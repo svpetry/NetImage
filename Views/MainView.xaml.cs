@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using Microsoft.Win32;
 using NetImage.Models;
 using NetImage.ViewModels;
 using RenameRequestEventArgs = NetImage.ViewModels.RenameRequestEventArgs;
@@ -23,6 +24,7 @@ namespace NetImage.Views
         private ListSortDirection _currentSortDirection = ListSortDirection.Ascending;
         private string _searchBuffer = string.Empty;
         private System.Windows.Threading.DispatcherTimer? _searchTimer;
+        private bool _closeWorkflowStarted;
 
         public MainView()
         {
@@ -477,21 +479,7 @@ namespace NetImage.Views
             base.OnInitialized(e);
             if (DataContext is MainViewModel vm)
             {
-                vm.CreateFolderRequested += OnCreateFolderRequested;
-                vm.AboutRequested += OnAboutRequested;
-                vm.CreateFolderError += OnCreateFolderError;
-                vm.AddError += OnAddError;
-                vm.NewImageError += OnNewImageError;
-                vm.DeleteError += OnDeleteError;
-                vm.ExtractError += OnExtractError;
-                vm.SaveError += OnSaveError;
-                vm.CloseImageRequested += OnCloseImageRequested;
-                vm.RenameRequested += OnRenameRequested;
-                vm.RenameError += OnRenameError;
-                vm.MoveError += OnMoveError;
-                vm.FormatRequested += OnFormatRequested;
-                vm.TreeViewBuilt += OnTreeViewBuilt;
-                vm.FolderSizeRequested += OnFolderSizeRequested;
+                SubscribeToViewModel(vm);
 
                 // Handle command-line file path (for file associations)
                 var filePath = App.CommandLineFilePath;
@@ -504,66 +492,114 @@ namespace NetImage.Views
             DataContextChanged += (_, e) =>
             {
                 if (e.OldValue is MainViewModel oldVm)
-                {
-                    oldVm.CreateFolderRequested -= OnCreateFolderRequested;
-                    oldVm.AboutRequested -= OnAboutRequested;
-                    oldVm.CreateFolderError -= OnCreateFolderError;
-                    oldVm.AddError -= OnAddError;
-                    oldVm.NewImageError -= OnNewImageError;
-                    oldVm.DeleteError -= OnDeleteError;
-                    oldVm.ExtractError -= OnExtractError;
-                    oldVm.SaveError -= OnSaveError;
-                    oldVm.FormatRequested -= OnFormatRequested;
-                    oldVm.CloseImageRequested -= OnCloseImageRequested;
-                    oldVm.RenameRequested -= OnRenameRequested;
-                    oldVm.RenameError -= OnRenameError;
-                    oldVm.MoveError -= OnMoveError;
-                    oldVm.TreeViewBuilt -= OnTreeViewBuilt;
-                    oldVm.FolderSizeRequested -= OnFolderSizeRequested;
-                }
+                    UnsubscribeFromViewModel(oldVm);
+
                 if (e.NewValue is MainViewModel newVm)
-                {
-                    newVm.CreateFolderRequested += OnCreateFolderRequested;
-                    newVm.AboutRequested += OnAboutRequested;
-                    newVm.CreateFolderError += OnCreateFolderError;
-                    newVm.AddError += OnAddError;
-                    newVm.NewImageError += OnNewImageError;
-                    newVm.DeleteError += OnDeleteError;
-                    newVm.ExtractError += OnExtractError;
-                    newVm.SaveError += OnSaveError;
-                    newVm.CloseImageRequested += OnCloseImageRequested;
-                    newVm.RenameRequested += OnRenameRequested;
-                    newVm.RenameError += OnRenameError;
-                    newVm.MoveError += OnMoveError;
-                    newVm.FormatRequested += OnFormatRequested;
-                    newVm.TreeViewBuilt += OnTreeViewBuilt;
-                    newVm.FolderSizeRequested += OnFolderSizeRequested;
-                }
+                    SubscribeToViewModel(newVm);
             };
+        }
+
+        private void SubscribeToViewModel(MainViewModel vm)
+        {
+            vm.CreateFolderRequested += OnCreateFolderRequested;
+            vm.AboutRequested += OnAboutRequested;
+            vm.CreateFolderError += OnCreateFolderError;
+            vm.AddError += OnAddError;
+            vm.NewImageError += OnNewImageError;
+            vm.DeleteError += OnDeleteError;
+            vm.ExtractError += OnExtractError;
+            vm.SaveError += OnSaveError;
+            vm.CloseImageRequested += OnCloseImageRequested;
+            vm.RenameRequested += OnRenameRequested;
+            vm.RenameError += OnRenameError;
+            vm.MoveError += OnMoveError;
+            vm.FormatRequested += OnFormatRequested;
+            vm.TreeViewBuilt += OnTreeViewBuilt;
+            vm.FolderSizeRequested += OnFolderSizeRequested;
+            vm.NewImageRequested += OnNewImageRequested;
+            vm.OpenFileRequested += OnOpenFileRequested;
+            vm.SaveFileRequested += OnSaveFileRequested;
+            vm.FolderBrowseRequested += OnFolderBrowseRequested;
+            vm.FileEditRequested += OnFileEditRequested;
+            vm.BootSectorEditRequested += OnBootSectorEditRequested;
+            vm.ImageMapRequested += OnImageMapRequested;
+            vm.PartitionsRequested += OnPartitionsRequested;
+        }
+
+        private void UnsubscribeFromViewModel(MainViewModel vm)
+        {
+            vm.CreateFolderRequested -= OnCreateFolderRequested;
+            vm.AboutRequested -= OnAboutRequested;
+            vm.CreateFolderError -= OnCreateFolderError;
+            vm.AddError -= OnAddError;
+            vm.NewImageError -= OnNewImageError;
+            vm.DeleteError -= OnDeleteError;
+            vm.ExtractError -= OnExtractError;
+            vm.SaveError -= OnSaveError;
+            vm.CloseImageRequested -= OnCloseImageRequested;
+            vm.RenameRequested -= OnRenameRequested;
+            vm.RenameError -= OnRenameError;
+            vm.MoveError -= OnMoveError;
+            vm.FormatRequested -= OnFormatRequested;
+            vm.TreeViewBuilt -= OnTreeViewBuilt;
+            vm.FolderSizeRequested -= OnFolderSizeRequested;
+            vm.NewImageRequested -= OnNewImageRequested;
+            vm.OpenFileRequested -= OnOpenFileRequested;
+            vm.SaveFileRequested -= OnSaveFileRequested;
+            vm.FolderBrowseRequested -= OnFolderBrowseRequested;
+            vm.FileEditRequested -= OnFileEditRequested;
+            vm.BootSectorEditRequested -= OnBootSectorEditRequested;
+            vm.ImageMapRequested -= OnImageMapRequested;
+            vm.PartitionsRequested -= OnPartitionsRequested;
         }
 
         protected override void OnClosing(CancelEventArgs e)
         {
             base.OnClosing(e);
-            if (DataContext is MainViewModel vm && vm.HasUnsavedChanges)
+
+            // While the prompt/save workflow is running, every further Closing
+            // must stay cancelled so the window cannot be torn down underneath it.
+            if (_closeWorkflowStarted)
             {
-                var result = MessageBox.Show(
-                    "You have unsaved changes. Do you want to save them before closing?",
-                    "Unsaved Changes",
-                    MessageBoxButton.YesNoCancel,
-                    MessageBoxImage.Question);
+                e.Cancel = true;
+                return;
+            }
 
-                if (result == MessageBoxResult.Cancel)
-                {
-                    e.Cancel = true;
-                    return;
-                }
+            if (e.Cancel || DataContext is not MainViewModel vm)
+                return;
 
-                if (result == MessageBoxResult.Yes)
+            if (vm.HasUnsavedChanges)
+            {
+                _closeWorkflowStarted = true;
+                e.Cancel = true;
+
+                // Defer until this Closing event has returned. Calling Close()
+                // from inside the synchronous handler re-enters Closing and throws.
+                Dispatcher.BeginInvoke(new Action(() => _ = CloseWindowAsync(vm)));
+                return;
+            }
+
+            // Save As or the first mutation can still be in progress before the
+            // dirty flag is set; never close underneath an active operation.
+            if (vm.IsBusy)
+                e.Cancel = true;
+        }
+
+        private async Task CloseWindowAsync(MainViewModel vm)
+        {
+            try
+            {
+                if (await vm.CloseImageAsync())
                 {
-                    e.Cancel = true;
-                    vm.SaveCommand.Execute(null);
+                    // Clear the guard before Close() so the resulting Closing
+                    // event (now with a clean view model) can proceed.
+                    _closeWorkflowStarted = false;
+                    Close();
                 }
+            }
+            finally
+            {
+                _closeWorkflowStarted = false;
             }
         }
 
@@ -879,6 +915,96 @@ namespace NetImage.Views
                     break;
             }
         }
+
+        #region Dialog requests from the view model
+
+        private void OnNewImageRequested(object? sender, NewImageRequestEventArgs e)
+        {
+            var dialog = new NewDiskImageDialog { Owner = this };
+            if (dialog.ShowDialog() == true && dialog.SelectedSize > 0)
+            {
+                e.Confirmed = true;
+                e.SelectedSize = dialog.SelectedSize;
+                e.IsHardDisk = dialog.IsHardDisk;
+                e.Cylinders = dialog.Cylinders;
+                e.Heads = dialog.Heads;
+                e.SectorsPerTrack = dialog.SectorsPerTrack;
+            }
+        }
+
+        private void OnOpenFileRequested(object? sender, OpenFileRequestEventArgs e)
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = e.Title,
+                Filter = e.Filter
+            };
+
+            if (dialog.ShowDialog() == true)
+                e.FileName = dialog.FileName;
+        }
+
+        private void OnSaveFileRequested(object? sender, SaveFileRequestEventArgs e)
+        {
+            var dialog = new SaveFileDialog
+            {
+                Title = e.Title,
+                Filter = e.Filter,
+                FileName = e.FileName
+            };
+
+            if (dialog.ShowDialog() == true)
+            {
+                e.FileName = dialog.FileName;
+                e.Confirmed = true;
+            }
+        }
+
+        private void OnFolderBrowseRequested(object? sender, FolderBrowseRequestEventArgs e)
+        {
+            var dialog = new OpenFolderDialog { Title = e.Title };
+            if (dialog.ShowDialog() == true)
+                e.FolderName = dialog.FolderName;
+        }
+
+        private void OnFileEditRequested(object? sender, FileEditRequestEventArgs e)
+        {
+            var dialog = new FileEditDialog { Owner = this };
+            dialog.SetFileContent(e.FileName, e.Content, e.FileSize, e.Modified);
+
+            if (dialog.ShowDialog() == true && dialog.EditedContent != null)
+            {
+                e.Confirmed = true;
+                e.EditedContent = dialog.EditedContent;
+            }
+        }
+
+        private void OnBootSectorEditRequested(object? sender, BootSectorEditRequestEventArgs e)
+        {
+            var dialog = new BootSectorDialog { Owner = this };
+            dialog.SetBootSector(e.BootSector);
+
+            if (dialog.ShowDialog() == true && dialog.EditedBootSector != null)
+            {
+                e.Confirmed = true;
+                e.EditedBootSector = dialog.EditedBootSector;
+            }
+        }
+
+        private void OnImageMapRequested(object? sender, ImageMapRequestEventArgs e)
+        {
+            var dialog = new ImageMapDialog { Owner = this };
+            dialog.LoadImage(e.Worker);
+            dialog.ShowDialog();
+        }
+
+        private void OnPartitionsRequested(object? sender, PartitionsRequestEventArgs e)
+        {
+            var dialog = new PartitionsDialog(e.Partitions, e.BytesPerSector) { Owner = this };
+            dialog.ShowDialog();
+        }
+
+        #endregion
 
         private void GridViewHeader_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {

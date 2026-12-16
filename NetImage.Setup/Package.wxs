@@ -7,6 +7,17 @@
     <ui:WixUI Id="WixUI_InstallDir" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
 
+    <!-- Windows requires the current user to confirm default apps in Settings. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
+              Value="Open Settings to make NetImage the default for .ima and .img files" />
+    <CustomAction Id="OpenDefaultApps" Directory="WindowsFolder"
+                  ExeCommand="&quot;[WindowsFolder]explorer.exe&quot; ms-settings:defaultapps?registeredAppMachine=NetImage"
+                  Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="OpenDefaultApps"
+               Order="1" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+
     <Feature Id="Main">
       <ComponentGroupRef Id="MainComponents" />
     </Feature>
@@ -27,6 +38,24 @@
       <Component>
         <!-- Since we run dotnet publish into publish_dir, we package the exe from there -->
         <File Id="NetImageExe" Source="..\publish_dir\NetImage.exe" KeyPath="yes" />
+
+        <RegistryKey Root="HKLM" Key="Software\Classes\NetImage.DiskImage">
+          <RegistryValue Type="string" Value="NetImage disk image" />
+          <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#NetImageExe]&quot;,0" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#NetImageExe]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="NetImage"
+                       Type="string" Value="Software\NetImage\Capabilities" />
+        <RegistryKey Root="HKLM" Key="Software\NetImage\Capabilities">
+          <RegistryValue Name="ApplicationName" Type="string" Value="NetImage" />
+          <RegistryValue Name="ApplicationDescription" Type="string" Value="Browse and edit FAT disk images." />
+        </RegistryKey>
+        <?foreach extension in ima;img ?>
+          <RegistryValue Root="HKLM" Key="Software\NetImage\Capabilities\FileAssociations"
+                         Name=".$(var.extension)" Type="string" Value="NetImage.DiskImage" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\.$(var.extension)\OpenWithProgids"
+                         Name="NetImage.DiskImage" Type="string" Value="" />
+        <?endforeach?>
         
         <Shortcut Id="ApplicationShortcut"
                   Directory="ApplicationProgramsFolder"

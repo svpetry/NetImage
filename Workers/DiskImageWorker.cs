@@ -70,8 +70,135 @@ namespace NetImage.Workers
             if (_imageData == null)
                 throw new InvalidOperationException("No image data to save.");
 
-            await File.WriteAllBytesAsync(imageName, _imageData);
+            // Snapshot the in-memory image before yielding so a concurrent edit cannot produce a torn save.
+            var snapshot = (byte[])_imageData.Clone();
+            await AtomicImageWriter.WriteAsync(snapshot, imageName);
         }
+
+        /// <summary>
+        /// Runs a mutation as a single unit: all image bytes, derived metadata and the allocation hint are restored
+        /// when any step fails. The parsed view is rebuilt exactly once, and <paramref name="validate"/> verifies the
+        /// reparse result before the transaction commits.
+        /// </summary>
+        private void RunImageTransaction(Action operation, Func<ParseResult, bool> validate, Action<Exception>? onFailure = null)
+        {
+            if (_imageData == null || !_isLoaded)
+                throw new InvalidOperationException("Image must be opened before modifying.");
+
+            var originalData = (byte[])_imageData.Clone();
+            var originalPartitionStart = _partitionStartSector;
+            var originalBytesPerSector = BytesPerSector;
+            var originalFatType = _fatType;
+            var originalVolumeLabel = VolumeLabel;
+            var originalFiles = new List<FileEntry>(FilesAndFolders);
+            var originalPartitions = new List<MbrPartition>(_partitions);
+            var originalNextFreeCluster = _nextFreeCluster;
+            var originalLoaded = _isLoaded;
+
+            try
+            {
+                operation();
+                var parseResult = ParseFatFilesystem();
+                if (!validate(parseResult))
+                    throw new InvalidOperationException("The operation produced an invalid FAT filesystem.");
+            }
+            catch (Exception ex) when (onFailure != null)
+            {
+                if (ex is OutOfMemoryException)
+                    throw;
+
+                RestoreImageState(originalData, originalPartitionStart, originalBytesPerSector, originalFatType,
+                    originalVolumeLabel, originalFiles, originalPartitions, originalNextFreeCluster, originalLoaded);
+                onFailure(ex);
+                throw;
+            }
+            catch
+            {
+                RestoreImageState(originalData, originalPartitionStart, originalBytesPerSector, originalFatType,
+                    originalVolumeLabel, originalFiles, originalPartitions, originalNextFreeCluster, originalLoaded);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Restores every image byte and all fields derived from them after a failed transactional mutation. The
+        /// image reference itself is replaced (rather than copied in place) so any spans captured by the failed
+        /// operation cannot observe the restored bytes.
+        /// </summary>
+        private void RestoreImageState(
+            byte[] originalData,
+            uint originalPartitionStart,
+            uint originalBytesPerSector,
+            FatType? originalFatType,
+            string originalVolumeLabel,
+            List<FileEntry> originalFiles,
+            List<MbrPartition> originalPartitions,
+            uint originalNextFreeCluster,
+            bool originalLoaded)
+        {
+            _imageData = originalData;
+            _partitionStartSector = originalPartitionStart;
+            BytesPerSector = originalBytesPerSector;
+            _fatType = originalFatType;
+            VolumeLabel = originalVolumeLabel;
+            FilesAndFolders.Clear();
+            FilesAndFolders.AddRange(originalFiles);
+            _partitions.Clear();
+            _partitions.AddRange(originalPartitions);
+            _nextFreeCluster = originalNextFreeCluster;
+            _isLoaded = originalLoaded;
+        }
+
+        /// <summary>
+        /// Runs a group of filesystem mutations as a single unit: all image bytes and the allocation hint are
+        /// restored when any step fails, and the parsed view is rebuilt exactly once after a successful batch.
+        /// </summary>
+        private void RunImageBatch(Action operation, string operationName = "modifying")
+        {
+            if (_imageData == null || !_isLoaded)
+                throw new InvalidOperationException($"Image must be opened before {operationName}.");
+
+            RunImageTransaction(
+                operation,
+                result => result == ParseResult.Loaded
+                    ? true
+                    : throw new InvalidOperationException("The batch produced an invalid FAT filesystem."));
+        }
+
+        /// <summary>
+        /// Normalizes a backslash-separated image path and removes entries already covered by an ancestor in the
+        /// same batch (deleting/moving a parent also handles everything below it).
+        /// </summary>
+        private static List<string> PrepareBatchPaths(IEnumerable<string> paths)
+        {
+            ArgumentNullException.ThrowIfNull(paths);
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var candidates = new List<string>();
+
+            foreach (var path in paths)
+            {
+                if (path == null)
+                    throw new ArgumentException("Paths cannot be null.", nameof(paths));
+
+                var normalized = NormalizeImagePath(path);
+                if (normalized.Length == 0)
+                    throw new ArgumentException("Paths cannot be empty.", nameof(paths));
+
+                if (seen.Add(normalized))
+                    candidates.Add(normalized);
+            }
+
+            return candidates
+                .Where(candidate => !candidates.Any(other => IsDescendantImagePath(candidate, other)))
+                .ToList();
+        }
+
+        private static string NormalizeImagePath(string path)
+            => path.Replace('/', '\\').Trim('\\');
+
+        private static bool IsDescendantImagePath(string path, string ancestor)
+            => path.StartsWith(ancestor + "\\", StringComparison.OrdinalIgnoreCase);
 
         private ParseResult ParseFatFilesystem()
         {
@@ -79,53 +206,61 @@ namespace NetImage.Workers
             VolumeLabel = string.Empty;
             _fatType = null;
             _partitionStartSector = 0;
+            BytesPerSector = 512;
             _partitions.Clear();
 
+            // A boot sector is always at least 512 bytes. Anything shorter cannot be a FAT image and must never be
+            // reported as loaded with empty metadata: callers would otherwise happily write into a truncated buffer.
             if (_imageData == null || _imageData.Length < 512)
-            {
-                return ParseResult.Loaded;
-            }
+                return ParseResult.NotFormatted;
 
             var bootSector = new ReadOnlySpan<byte>(_imageData, 0, 512);
 
-            // Check if this is an MBR partition table (hard disk image)
-            _partitionStartSector = CheckForPartitionTable(bootSector);
+            // MBR partition starts are LBA values in 512-byte host sectors. Keep the raw byte offset here and only
+            // normalize _partitionStartSector to BPB sectors after the filesystem sector size is known, so every
+            // later offset calculation uses one consistent unit.
+            var partitionStartSectorRaw = CheckForPartitionTable(bootSector);
+            var partitionByteOffset = (long)partitionStartSectorRaw * 512;
 
-            System.Diagnostics.Debug.WriteLine($"Partition start sector: {_partitionStartSector}, byte offset: {_partitionStartSector * 512}");
-
-            // If partition found, read boot sector from partition start
-            if (_partitionStartSector > 0)
+            if (partitionByteOffset + 512 > _imageData.Length)
             {
-                var partitionByteOffset = _partitionStartSector * 512;
-                if (partitionByteOffset + 512 > _imageData.Length)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Partition offset out of bounds: {partitionByteOffset} + 512 > {_imageData.Length}");
-                    return ParseResult.Loaded;
-                }
-                bootSector = new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512);
-                System.Diagnostics.Debug.WriteLine($"Read boot sector from partition at sector {_partitionStartSector} (byte offset {partitionByteOffset})");
-            }
-
-            if (!IsFatBootSector(bootSector))
-            {
-                System.Diagnostics.Debug.WriteLine($"FAT boot sector check failed at sector {_partitionStartSector}");
-                System.Diagnostics.Debug.WriteLine($"First 16 bytes: [{string.Join(" ", bootSector.Slice(0, 16).ToArray().Select(b => b.ToString("X2")))}]");
-                System.Diagnostics.Debug.WriteLine($"Bytes 11-15 (BPB area): [{string.Join(" ", bootSector.Slice(11, 5).ToArray().Select(b => b.ToString("X2")))}]");
-                System.Diagnostics.Debug.WriteLine($"Signature bytes 510-511: {bootSector[510]:X2} {bootSector[511]:X2}");
+                System.Diagnostics.Debug.WriteLine($"Partition offset out of bounds: {partitionByteOffset} + 512 > {_imageData.Length}");
                 return ParseResult.NotFormatted;
             }
 
-            System.Diagnostics.Debug.WriteLine($"FAT boot sector found at sector {_partitionStartSector}");
+            if (partitionStartSectorRaw > 0)
+                bootSector = new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512);
+
+            if (!IsFatBootSector(bootSector))
+            {
+                System.Diagnostics.Debug.WriteLine($"FAT boot sector check failed at byte offset {partitionByteOffset}");
+                return ParseResult.NotFormatted;
+            }
 
             var bpb = ParseBpb(bootSector);
             BytesPerSector = bpb.BytesPerSector;
             _fatType = GetFatType(bpb);
+
+            // FAT32 is unsupported but still recognizable from the boot sector alone; preserve the reported type for
+            // callers without treating the image as loaded or reading a directory from it.
             if (_fatType == FatType.Fat32)
             {
                 System.Diagnostics.Debug.WriteLine("FAT32 is not supported.");
                 return ParseResult.UnsupportedFat32;
             }
 
+            if (!TryValidateFatGeometry(bpb, partitionByteOffset))
+            {
+                System.Diagnostics.Debug.WriteLine("FAT geometry is invalid or the image is truncated.");
+                _fatType = null;
+                BytesPerSector = 512;
+                _partitionStartSector = 0;
+                return ParseResult.NotFormatted;
+            }
+
+            _partitionStartSector = (uint)(partitionByteOffset / bpb.BytesPerSector);
+
+            System.Diagnostics.Debug.WriteLine($"FAT boot sector found at byte offset {partitionByteOffset} (partition sector {_partitionStartSector})");
             System.Diagnostics.Debug.WriteLine($"BPB: BytesPerSector={bpb.BytesPerSector}, SectorsPerCluster={bpb.SectorsPerCluster}, ReservedSectors={bpb.ReservedSectors}, NumFats={bpb.NumFats}, RootDirEntries={bpb.RootDirEntries}, TotalSectors16={bpb.TotalSectors16}, TotalSectors32={bpb.TotalSectors32}, SectorsPerFat16={bpb.SectorsPerFat16}, SectorsPerFat={bpb.SectorsPerFat}");
 
             var rootDirectory = GetRootDirectory(bpb);
@@ -135,12 +270,68 @@ namespace NetImage.Workers
             ExtractVolumeLabel(rootDirectory.StartSector, rootDirectory.NumSectors, bpb);
 
             if (string.IsNullOrWhiteSpace(VolumeLabel))
-            {
                 VolumeLabel = System.IO.Path.GetFileNameWithoutExtension(FilePath);
+
+            if (!ReadDirectoryEntries(rootDirectory, string.Empty, bpb))
+            {
+                // A cyclic or excessively deep directory tree is not a usable filesystem. Reset every parsed field so
+                // callers never see a half-loaded worker with entries from the partially traversed tree.
+                FilesAndFolders.Clear();
+                VolumeLabel = string.Empty;
+                _fatType = null;
+                BytesPerSector = 512;
+                _partitionStartSector = 0;
+                _partitions.Clear();
+                return ParseResult.NotFormatted;
             }
 
-            ReadDirectoryEntries(rootDirectory, string.Empty, bpb);
             return ParseResult.Loaded;
+        }
+
+        /// <summary>
+        /// Rejects boot sectors whose declared geometry cannot fit in the image or does not describe a usable
+        /// FAT12/FAT16 volume. This keeps truncated images from being parsed into empty, apparently valid filesystems.
+        /// </summary>
+        private bool TryValidateFatGeometry(Bpb bpb, long partitionByteOffset)
+        {
+            if (!IsValidBytesPerSector(bpb.BytesPerSector) || !IsValidSectorsPerCluster(bpb.SectorsPerCluster))
+                return false;
+
+            if (bpb.ReservedSectors == 0 || bpb.NumFats == 0 || bpb.NumFats > 4 || bpb.SectorsPerFat == 0 ||
+                bpb.RootDirEntries == 0)
+                return false;
+
+            // MBR starts are always 512-byte LBAs. Do not truncate the division into BPB sectors: if the LBA is not
+            // aligned to the filesystem's sector size, the geometry is unsupported and must be rejected outright.
+            if (partitionByteOffset < 0 || partitionByteOffset % bpb.BytesPerSector != 0 ||
+                partitionByteOffset >= _imageData!.Length)
+                return false;
+
+            var totalSectors = (ulong)GetTotalSectors(bpb);
+            if (totalSectors == 0)
+                return false;
+
+            var availableSectors = (ulong)(_imageData.Length - partitionByteOffset) / bpb.BytesPerSector;
+            if (totalSectors > availableSectors)
+                return false;
+
+            var rootDirSectors = GetRootDirSizeSectors(bpb);
+            if (rootDirSectors == 0)
+                return false;
+
+            var overhead = (ulong)bpb.ReservedSectors + ((ulong)bpb.NumFats * bpb.SectorsPerFat) + rootDirSectors;
+            if (overhead >= totalSectors)
+                return false;
+
+            var clusterCount = (totalSectors - overhead) / bpb.SectorsPerCluster;
+            if (clusterCount == 0 || clusterCount != bpb.ClusterCount)
+                return false;
+
+            var entries = clusterCount + 2; // clusters 0 and 1 are reserved
+            var requiredFatBytes = IsFat12(bpb) ? ((entries * 3) + 1) / 2 : entries * 2;
+            var fatBytes = (ulong)bpb.SectorsPerFat * bpb.BytesPerSector;
+
+            return requiredFatBytes <= fatBytes;
         }
 
         /// <summary>
@@ -280,6 +471,12 @@ namespace NetImage.Workers
             }
         }
 
+        private static bool IsValidBytesPerSector(uint bytesPerSector)
+            => bytesPerSector is 512 or 1024 or 2048 or 4096;
+
+        private static bool IsValidSectorsPerCluster(byte sectorsPerCluster)
+            => sectorsPerCluster is 1 or 2 or 4 or 8 or 16 or 32 or 64;
+
         private bool IsFatBootSector(ReadOnlySpan<byte> sector)
         {
             if (sector.Length < 512)
@@ -295,13 +492,7 @@ namespace NetImage.Workers
             var sectorsPerCluster = sector[13];
             var reservedSectors = BitConverter.ToUInt16(sector.Slice(14, 2));
 
-            // bytesPerSector must be a valid power of 2
-            if (bytesPerSector != 512 && bytesPerSector != 1024 && bytesPerSector != 2048 && bytesPerSector != 4096)
-                return false;
-
-            // sectorsPerCluster must be a valid power of 2
-            if (sectorsPerCluster != 1 && sectorsPerCluster != 2 && sectorsPerCluster != 4 &&
-                sectorsPerCluster != 8 && sectorsPerCluster != 16 && sectorsPerCluster != 32 && sectorsPerCluster != 64)
+            if (!IsValidBytesPerSector(bytesPerSector) || !IsValidSectorsPerCluster(sectorsPerCluster))
                 return false;
 
             // reservedSectors should be reasonable (typically 1-32 for FAT12/16, up to 128 for FAT32)
@@ -670,6 +861,15 @@ namespace NetImage.Workers
             return -1;
         }
 
+        /// <summary>
+        /// Creates a one-shot directory index for a clustered directory scan. Fixed root directories stay on the
+        /// arithmetic path and do not need an index. Nothing is cached between scans, so later writes cannot go stale.
+        /// </summary>
+        private DirectoryEntryIndex? CreateDirectoryEntryIndex(DirectoryLocation directory, Bpb bpb)
+            => directory.FirstCluster == 0
+                ? null
+                : new DirectoryEntryIndex(EnumerateDirectoryEntryOffsets(directory, bpb));
+
         private bool TryResolveDirectory(string path, Bpb bpb, out DirectoryLocation directory)
         {
             directory = GetRootDirectory(bpb);
@@ -679,6 +879,12 @@ namespace NetImage.Workers
 
             foreach (var part in path.Split('\\', StringSplitOptions.RemoveEmptyEntries))
             {
+                // Paths supplied by callers (and paths synthesized from crafted LFN entries) are image-relative.
+                // Refuse traversal/rooted components instead of letting them select a different directory chain.
+                if (part is "." or ".." || part.IndexOfAny(new[] { '/', ':' }) >= 0 ||
+                    !string.IsNullOrEmpty(System.IO.Path.GetPathRoot(part)))
+                    return false;
+
                 var dirCluster = FindDirectoryCluster(directory, part, bpb);
                 if (dirCluster == 0)
                     return false;
@@ -689,9 +895,25 @@ namespace NetImage.Workers
             return true;
         }
 
-        private void ReadDirectoryEntries(DirectoryLocation directory, string parentPath, Bpb bpb)
+        /// <summary>Maximum nested directory depth accepted from an image, including the root.</summary>
+        private const int MaxDirectoryDepth = 64;
+
+        /// <summary>
+        /// Reads one directory and its descendants. <paramref name="visitedClusters"/> is shared across the whole walk
+        /// so a cluster reachable twice (the usual symptom of a crafted cycle) is rejected instead of recursed into.
+        /// </summary>
+        private bool ReadDirectoryEntries(DirectoryLocation directory, string parentPath, Bpb bpb,
+            HashSet<uint>? visitedClusters = null, int depth = 0)
         {
+            if (depth >= MaxDirectoryDepth)
+                return false;
+
+            visitedClusters ??= new HashSet<uint>();
+            if (directory.FirstCluster != 0 && !visitedClusters.Add(directory.FirstCluster))
+                return false;
+
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             foreach (var offset in EnumerateDirectoryEntryOffsets(directory, bpb))
             {
@@ -716,7 +938,7 @@ namespace NetImage.Workers
 
                 // Try to read LFN first, fall back to short name if no LFN
                 var shortName = DecodeEntryName(entry);
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var name = longName ?? shortName;
 
                 if (name == "." || name == "..")
@@ -731,41 +953,18 @@ namespace NetImage.Workers
                 if (isDir)
                 {
                     var firstCluster = GetFirstCluster(entry);
-                    if (IsDataCluster(firstCluster, bpb))
-                    {
-                        ReadDirectoryEntries(GetSubdirectoryLocation(firstCluster, bpb), fullPath, bpb);
-                    }
+                    if (IsDataCluster(firstCluster, bpb) &&
+                        !ReadDirectoryEntries(GetSubdirectoryLocation(firstCluster, bpb), fullPath, bpb,
+                            visitedClusters, depth + 1))
+                        return false;
                 }
             }
+
+            return true;
         }
 
         private string DecodeEntryName(ReadOnlySpan<byte> entry)
-        {
-            var namePart1 = DecodeNamePart(entry.Slice(0, 8));
-            var extPart = DecodeNamePart(entry.Slice(8, 3));
-
-            var namePart1Trimmed = namePart1.TrimEnd(' ');
-            var extPartTrimmed = extPart.TrimEnd(' ');
-
-            var name = string.IsNullOrEmpty(extPartTrimmed)
-                ? namePart1Trimmed
-                : $"{namePart1Trimmed}.{extPartTrimmed}";
-
-            return name;
-        }
-
-        private string DecodeNamePart(ReadOnlySpan<byte> span)
-        {
-            var result = new System.Text.StringBuilder();
-            foreach (var b in span)
-            {
-                if (b == 0x20)
-                    result.Append(' ');
-                else if (b >= 0x20 && b < 0x7F)
-                    result.Append((char)b);
-            }
-            return result.ToString();
-        }
+            => FatNameCodec.DecodeEntryName(entry);
 
         private DateTime? ParseFatDateTime(ushort date, ushort time)
         {
@@ -792,107 +991,25 @@ namespace NetImage.Workers
         private static bool IsDeletedEntry(byte firstByte)
             => firstByte == 0xE5;
 
-        // LFN (Long File Name) constants per VFAT specification
-        private const byte ATTR_LFN = 0x0F; // Combination of READ_ONLY + HIDDEN + SYSTEM + VOLUME_LABEL
-        private const int LFN_NAME_PART1_SIZE = 5; // Bytes 1-10: 5 Unicode chars (10 bytes)
-        private const int LFN_NAME_PART2_SIZE = 6; // Bytes 14-25: 6 Unicode chars (12 bytes)
-        private const int LFN_NAME_PART3_SIZE = 2; // Bytes 28-31: 2 Unicode chars (4 bytes)
-        private const int LFN_CHARS_PER_ENTRY = 13; // Max Unicode chars per LFN entry
-
-        /// <summary>
-        /// Checks if a directory entry is an LFN (Long File Name) entry.
-        /// LFN entries have attribute byte 0x0F (all special attribute bits set).
-        /// </summary>
+        /// <summary>Checks whether an entry has the VFAT long-name attribute combination.</summary>
         private static bool IsLfNEntry(ReadOnlySpan<byte> entry)
-        {
-            return (entry[11] & ATTR_LFN) == ATTR_LFN;
-        }
-
-        /// <summary>
-        /// Gets the LFN sequence number from an LFN entry.
-        /// Lower 5 bits = sequence number, bit 6 = last-entry flag.
-        /// </summary>
-        private static byte GetLfNSequenceNumber(byte firstByte)
-        {
-            return (byte)(firstByte & 0x1F);
-        }
-
-        /// <summary>
-        /// Checks if this is the last LFN entry (closest to short name entry).
-        /// Bit 6 is set on the last entry.
-        /// </summary>
-        private static bool IsLastLfNEntry(byte firstByte)
-        {
-            return (firstByte & 0x40) != 0;
-        }
-
-        /// <summary>
-        /// Calculates the VFAT checksum for an 8.3 name.
-        /// This is used to link LFN entries with their corresponding 8.3 entry.
-        /// </summary>
-        private static byte CalculateChecksum(ReadOnlySpan<byte> shortName)
-        {
-            byte checksum = 0;
-            for (int i = 0; i < 11; i++)
-            {
-                checksum = (byte)(((checksum & 1) << 7) + (checksum >> 1) + shortName[i]);
-            }
-            return checksum;
-        }
-
-        /// <summary>
-        /// Decodes Unicode characters from an LFN entry.
-        /// LFN entries store 13 Unicode characters in UTF-16LE format at specific offsets.
-        /// </summary>
-        private static string DecodeLfNEntry(ReadOnlySpan<byte> entry)
-        {
-            var result = new System.Text.StringBuilder(LFN_CHARS_PER_ENTRY);
-
-            // Part 1: 5 characters at offsets 1-10 (2 bytes each)
-            for (int i = 0; i < LFN_NAME_PART1_SIZE; i++)
-            {
-                int offset = 1 + i * 2;
-                ushort ch = BitConverter.ToUInt16(entry.Slice(offset, 2));
-                if (ch == 0xFFFF || ch == 0x0000) return result.ToString();
-                result.Append((char)ch);
-            }
-
-            // Part 2: 6 characters at offsets 14-25 (2 bytes each)
-            for (int i = 0; i < LFN_NAME_PART2_SIZE; i++)
-            {
-                int offset = 14 + i * 2;
-                ushort ch = BitConverter.ToUInt16(entry.Slice(offset, 2));
-                if (ch == 0xFFFF || ch == 0x0000) return result.ToString();
-                result.Append((char)ch);
-            }
-
-            // Part 3: 2 characters at offsets 28-31 (2 bytes each)
-            for (int i = 0; i < LFN_NAME_PART3_SIZE; i++)
-            {
-                int offset = 28 + i * 2;
-                ushort ch = BitConverter.ToUInt16(entry.Slice(offset, 2));
-                if (ch == 0xFFFF || ch == 0x0000) return result.ToString();
-                result.Append((char)ch);
-            }
-
-            return result.ToString();
-        }
+            => FatNameCodec.IsLongNameEntry(entry);
 
         /// <summary>
         /// Reads the LFN entries preceding a short name entry and combines them into a full name.
         /// Valid VFAT entries appear as N|LAST, N-1, ..., 1, then the short name entry. The preceding entries are
         /// located through the directory's cluster chain, so a chain that continues in a non-adjacent cluster works too.
         /// </summary>
-        private string? ReadLongFileName(DirectoryLocation directory, int shortNameOffset, Bpb bpb)
+        private string? ReadLongFileName(DirectoryLocation directory, int shortNameOffset, Bpb bpb, DirectoryEntryIndex? directoryIndex)
         {
             var imageData = _imageData!;
             var shortNameEntry = new ReadOnlySpan<byte>(imageData, shortNameOffset, 32);
 
             // Get expected checksum from the short name entry
-            byte expectedChecksum = CalculateChecksum(shortNameEntry);
+            var expectedChecksum = FatNameCodec.CalculateChecksum(shortNameEntry);
 
             // Check if there are any LFN entries in front of the short name entry
-            var lfnOffsets = GetLfNEntryOffsets(directory, shortNameOffset, bpb);
+            var lfnOffsets = GetLfNEntryOffsets(directory, shortNameOffset, bpb, directoryIndex);
             if (lfnOffsets.Count == 0)
             {
                 return null; // No LFN
@@ -907,16 +1024,16 @@ namespace NetImage.Workers
                 var entry = new ReadOnlySpan<byte>(imageData, lfnOffsets[i], 32);
                 var firstByte = entry[0];
 
-                if (GetLfNSequenceNumber(firstByte) != lfnOffsets.Count - i)
+                if (FatNameCodec.GetLongNameSequenceNumber(firstByte) != lfnOffsets.Count - i)
                     return null;
 
-                if (IsLastLfNEntry(firstByte) != (i == 0))
+                if (FatNameCodec.IsLastLongNameEntry(firstByte) != (i == 0))
                     return null;
 
                 if (entry[13] != expectedChecksum)
                     return null;
 
-                lfnParts.Add(DecodeLfNEntry(entry));
+                lfnParts.Add(FatNameCodec.DecodeLongNameEntry(entry));
             }
 
             // Combine all parts
@@ -926,16 +1043,37 @@ namespace NetImage.Workers
         }
 
         /// <summary>
-        /// Collects the offsets of the LFN entries that belong to a short name entry, walking backwards through the
-        /// directory's cluster chain. Offsets are returned in directory order (first LFN entry first).
+        /// Collects the offsets of the LFN entries that belong to a short name entry. Fixed root directories use
+        /// contiguous 32-byte arithmetic; clustered directories reuse the index built for the caller's directory
+        /// scan instead of rebuilding it for every entry. Offsets are returned in directory order (first LFN first).
         /// </summary>
-        private List<int> GetLfNEntryOffsets(DirectoryLocation directory, int shortNameOffset, Bpb bpb)
+        private List<int> GetLfNEntryOffsets(DirectoryLocation directory, int shortNameOffset, Bpb bpb, DirectoryEntryIndex? directoryIndex)
         {
             var imageData = _imageData!;
             var offsets = new List<int>();
 
-            int entryIndex = GetDirectoryEntryIndex(directory, shortNameOffset, bpb);
-            int offset = GetDirectoryEntryOffset(directory, entryIndex - 1, bpb);
+            DirectoryEntryIndex? index = null;
+            int shortNameIndex = -1;
+            var rootStart = 0;
+            var rootLimit = 0;
+            int offset;
+
+            if (directory.FirstCluster == 0)
+            {
+                rootStart = (int)(directory.StartSector * bpb.BytesPerSector);
+                rootLimit = Math.Min(rootStart + (GetDirectoryEntriesPerBlock(directory, bpb) * 32), imageData.Length);
+                if (shortNameOffset < rootStart || shortNameOffset + 32 > rootLimit)
+                    offset = -1;
+                else
+                    offset = shortNameOffset - 32;
+            }
+            else
+            {
+                // Fallback keeps direct callers correct; normal directory scans pass their own one-shot index.
+                index = directoryIndex ?? new DirectoryEntryIndex(EnumerateDirectoryEntryOffsets(directory, bpb));
+                shortNameIndex = index.GetIndex(shortNameOffset);
+                offset = index.GetOffset(shortNameIndex - 1);
+            }
 
             while (offset >= 0)
             {
@@ -947,159 +1085,29 @@ namespace NetImage.Workers
 
                 offsets.Insert(0, offset);
 
-                entryIndex--;
-                offset = GetDirectoryEntryOffset(directory, entryIndex - 1, bpb);
+                if (index == null)
+                {
+                    offset -= 32;
+                    if (offset < rootStart || offset + 32 > rootLimit)
+                        offset = -1;
+                }
+                else
+                {
+                    shortNameIndex--;
+                    offset = index.GetOffset(shortNameIndex - 1);
+                }
             }
 
             return offsets;
         }
 
-        /// <summary>
-        /// Checks if a filename needs LFN entries (is longer than 8.3 or contains special characters).
-        /// </summary>
-        private static bool NeedsLfNEntry(string fileName)
-        {
-            var lastDotIndex = fileName.LastIndexOf('.');
-            string namePart, extPart;
-            if (lastDotIndex > 0)
-            {
-                namePart = fileName.Substring(0, lastDotIndex);
-                extPart = fileName.Substring(lastDotIndex + 1);
-            }
-            else
-            {
-                namePart = fileName;
-                extPart = "";
-            }
-
-            // Check if it exceeds 8.3 limits
-            if (namePart.Length > 8 || extPart.Length > 3)
-                return true;
-
-            // Check for characters that require LFN (lowercase, special chars, Unicode)
-            foreach (char c in fileName)
-            {
-                if (c < 0x20 || c > 0x7E || char.IsLower(c))
-                    return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Computes the number of LFN entries required to store <paramref name="fileName"/> (assuming one is needed).
-        /// </summary>
-        private static int GetLfnEntryCount(string fileName)
-        {
-            return (fileName.Length + LFN_CHARS_PER_ENTRY - 1) / LFN_CHARS_PER_ENTRY;
-        }
-
+        /// <summary>Computes the long-name entries required after comparing the name with its final short alias.</summary>
         private static int GetRequiredLfnEntryCount(string fileName, string shortName)
-            => NeedsLfNEntry(fileName) ||
-               !string.Equals(ShortPaddedToDisplay(shortName), fileName, StringComparison.OrdinalIgnoreCase)
-                ? GetLfnEntryCount(fileName)
-                : 0;
+            => FatNameCodec.GetRequiredLongNameEntryCount(fileName, shortName);
 
-        /// <summary>
-        /// Encodes a filename into the ASCII 8.3 short-alias form written to disk: each character is upper-cased and
-        /// mapped to a representable FAT character (anything illegal or non-ASCII becomes '_'), so the produced alias
-        /// is pure ASCII. This makes the same bytes usable for alias collision checks, LFN checksums and short-entry
-        /// writes; the original (possibly Unicode) name is preserved separately in the LFN entries.
-        /// </summary>
-        private static string EncodeFileName(string fileName)
-        {
-            var lastDotIndex = fileName.LastIndexOf('.');
-            string namePart, extPart;
-            if (lastDotIndex > 0)
-            {
-                namePart = fileName.Substring(0, lastDotIndex);
-                extPart = fileName.Substring(lastDotIndex + 1);
-            }
-            else
-            {
-                namePart = fileName;
-                extPart = "";
-            }
-
-            return SanitizeFatPart(namePart, 8) + SanitizeFatPart(extPart, 3);
-        }
-
-        /// <summary>
-        /// Maps a raw name/extension segment to its ASCII FAT short representation: characters are upper-cased and any
-        /// character that is not legal in an 8.3 name (including all non-ASCII characters) is replaced with '_', then
-        /// the result is truncated to <paramref name="maxLength"/> and space padded.
-        /// </summary>
-        private static string SanitizeFatPart(string part, int maxLength)
-        {
-            var chars = new char[maxLength];
-            var length = 0;
-
-            foreach (var c in part)
-            {
-                if (length == maxLength)
-                    break;
-
-                chars[length++] = MapToFatChar(c);
-            }
-
-            return new string(chars, 0, length).PadRight(maxLength, ' ');
-        }
-
-        private static char MapToFatChar(char value)
-        {
-            var c = char.ToUpperInvariant(value);
-
-            if (c is >= '0' and <= '9')
-                return c;
-            if (c is >= 'A' and <= 'Z')
-                return c;
-            if ("!#$%&'()-@^_`{}~".IndexOf(c) >= 0)
-                return c;
-
-            return '_';
-        }
-
-        /// <summary>
-        /// Encodes an 8.3 short name (the padded string produced by <see cref="EncodeFileName"/>) into the exact 11 bytes
-        /// stored in a directory entry. The same bytes are used for alias collision comparisons, LFN checksums and short
-        /// entry writes so the three representations can never diverge.
-        /// </summary>
+        /// <summary>Returns the exact 11 short-entry bytes for a padded 8.3 alias.</summary>
         private static byte[] EncodeShortNameBytes(string shortName)
-        {
-            var padded = shortName.PadRight(11);
-            if (padded.Length > 11)
-                padded = padded.Substring(0, 11);
-
-            return System.Text.Encoding.ASCII.GetBytes(padded);
-        }
-
-        /// <summary>
-        /// Converts a space-padded on-disk 8.3 name (an 11-char "name(8)+ext(3)" string as produced by
-        /// <see cref="EncodeFileName"/>) into the dotted display form used by <see cref="DecodeEntryName"/>, so
-        /// generated aliases can be compared against existing entry names on equal footing.
-        /// </summary>
-        private static string ShortPaddedToDisplay(string paddedShortName)
-        {
-            var namePart = paddedShortName.Substring(0, 8).TrimEnd(' ');
-            var extPart = paddedShortName.Substring(8, 3).TrimEnd(' ');
-            return extPart.Length == 0 ? namePart : $"{namePart}.{extPart}";
-        }
-
-        /// <summary>
-        /// Builds a MS-DOS style "~n" short-name alias from the already truncated 8.3 base (the padded name and
-        /// extension parts) by keeping the leading characters that still fit beside the numeric tail.
-        /// </summary>
-        private static string BuildAliasShortName(string namePartPadded, string extPartPadded, int sequence)
-        {
-            var tail = "~" + sequence.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var maxBaseLength = 8 - tail.Length;
-            if (maxBaseLength < 1)
-                throw new IOException("Too many short-name collisions in this directory to generate a unique 8.3 alias.");
-
-            var namePart = namePartPadded.TrimEnd(' ');
-            var basePart = namePart.Substring(0, Math.Min(maxBaseLength, namePart.Length));
-            return (basePart + tail).PadRight(8, ' ') + extPartPadded;
-        }
+            => FatNameCodec.EncodeShortNameBytes(shortName);
 
         /// <summary>
         /// Produces a unique 8.3 short name for <paramref name="fileName"/> that does not collide with any name in
@@ -1107,21 +1115,7 @@ namespace NetImage.Workers
         /// free; otherwise a deterministic, bounded "~1", "~2", ... tail is appended until the alias is unique.
         /// </summary>
         private static string GenerateUniqueShortName(string fileName, ISet<string> takenShortNames)
-        {
-            var fullShortName = EncodeFileName(fileName);
-            if (!takenShortNames.Contains(ShortPaddedToDisplay(fullShortName)))
-                return fullShortName;
-
-            var namePartPadded = fullShortName.Substring(0, 8);
-            var extPartPadded = fullShortName.Substring(8, 3);
-
-            for (int sequence = 1; ; sequence++)
-            {
-                var candidate = BuildAliasShortName(namePartPadded, extPartPadded, sequence);
-                if (!takenShortNames.Contains(ShortPaddedToDisplay(candidate)))
-                    return candidate;
-            }
-        }
+            => FatNameCodec.GenerateUniqueShortName(fileName, takenShortNames);
 
         /// <summary>
         /// Collects the dotted short (8.3) names of every live, non-special entry in a directory. Deleted entries,
@@ -1165,6 +1159,7 @@ namespace NetImage.Workers
         private void ThrowIfNameCollision(DirectoryLocation directory, string name, Bpb bpb, string? ignoreName = null)
         {
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             foreach (var offset in EnumerateDirectoryEntryOffsets(directory, bpb))
             {
@@ -1184,7 +1179,7 @@ namespace NetImage.Workers
                 if (shortName == "." || shortName == "..")
                     continue;
 
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var existingName = longName ?? shortName;
 
                 // The entry being renamed is never a collision with itself.
@@ -1247,8 +1242,15 @@ namespace NetImage.Workers
 
             foreach (var segment in segments)
             {
-                if (segment == "." || segment == ".." || !string.IsNullOrEmpty(System.IO.Path.GetPathRoot(segment)))
+                if (segment == "." || segment == "..")
                     continue;
+
+                // Preserve the established behavior of neutralizing a drive/root prefix, but reject alternate data
+                // stream syntax and other colon-bearing names that would bypass a plain file target check.
+                if (!string.IsNullOrEmpty(System.IO.Path.GetPathRoot(segment)))
+                    continue;
+                if (segment.IndexOf(':') >= 0)
+                    return null;
 
                 current = System.IO.Path.Combine(current, segment);
             }
@@ -1366,7 +1368,7 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 return null;
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bootSector = new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512);
             if (!IsFatBootSector(bootSector))
                 return null;
@@ -1386,6 +1388,7 @@ namespace NetImage.Workers
         private byte[]? ReadFileContent(DirectoryLocation directory, string fileName, Bpb bpb)
         {
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             foreach (var offset in EnumerateDirectoryEntryOffsets(directory, bpb))
             {
@@ -1411,7 +1414,7 @@ namespace NetImage.Workers
                 if (shortName == "." || shortName == "..")
                     continue;
 
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var name = longName ?? shortName;
 
                 // Check if this is the file we're looking for
@@ -1460,6 +1463,12 @@ namespace NetImage.Workers
                     break;
             }
 
+            // A declared file size that the cluster chain (or the image bytes) cannot satisfy is corruption,
+            // not a shorter file. Returning a truncated array here would silently extract/save damaged data.
+            if ((uint)result.Count < fileSize)
+                throw new InvalidDataException(
+                    $"File data is incomplete: expected {fileSize} bytes but only {result.Count} bytes are readable from the cluster chain.");
+
             return result.ToArray();
         }
 
@@ -1469,7 +1478,7 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 return 0;
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512));
             if (bpb.BytesPerSector == 0 || bpb.SectorsPerCluster == 0)
                 return 0;
@@ -1482,7 +1491,7 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 return 0;
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512));
             if (bpb.BytesPerSector == 0 || bpb.SectorsPerCluster == 0)
                 return 0;
@@ -1520,7 +1529,7 @@ namespace NetImage.Workers
 
         private void CreateFolderInternal(string targetDirectory, string folderName)
         {
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData!, (int)partitionByteOffset, 512));
             if (!TryResolveDirectory(targetDirectory, bpb, out var currentDirectory))
                 throw new InvalidOperationException($"Directory '{targetDirectory}' not found on the disk image.");
@@ -1584,7 +1593,7 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 throw new InvalidOperationException("Image must be opened before updating files.");
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData!, (int)partitionByteOffset, 512));
 
             var lastSlash = path.LastIndexOf('\\');
@@ -1597,6 +1606,7 @@ namespace NetImage.Workers
             // Find the existing file entry and capture its current chain.
             var entryOffset = -1;
             uint oldFirstCluster = 0;
+            var directoryIndex = CreateDirectoryEntryIndex(currentDirectory, bpb);
             foreach (var offset in EnumerateDirectoryEntryOffsets(currentDirectory, bpb))
             {
                 var entry = new ReadOnlySpan<byte>(_imageData!, offset, 32);
@@ -1615,7 +1625,7 @@ namespace NetImage.Workers
                 if ((entry[11] & 0x08) != 0) continue; // volume label
                 if (IsDirectoryEntry(entry)) continue;
 
-                var longName = ReadLongFileName(currentDirectory, offset, bpb);
+                var longName = ReadLongFileName(currentDirectory, offset, bpb, directoryIndex);
                 var entryName = longName ?? shortName;
 
                 if (entryName.Equals(fileName, StringComparison.OrdinalIgnoreCase))
@@ -1689,7 +1699,7 @@ namespace NetImage.Workers
 
         private void AddFileInternal(string targetDirectory, string fileName, byte[] content)
         {
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData!, (int)partitionByteOffset, 512));
             if (!TryResolveDirectory(targetDirectory, bpb, out var currentDirectory))
                 throw new InvalidOperationException($"Directory '{targetDirectory}' not found on the disk image.");
@@ -1721,29 +1731,19 @@ namespace NetImage.Workers
         }
 
         public void AddHostDirectory(string targetDirectory, string hostFolderPath)
-        {
-            if (_imageData == null || !_isLoaded)
-                throw new InvalidOperationException("Image must be opened before adding folders.");
-
-            AddHostDirectoryInternal(targetDirectory, hostFolderPath, null);
-            ParseFatFilesystem();
-        }
+            => RunImageBatch(() => AddHostDirectoryInternal(targetDirectory, hostFolderPath, null), "adding folders");
 
         public Task AddHostDirectoryAsync(string targetDirectory, string hostFolderPath, long totalBytes, IProgress<OperationProgress>? progress = null)
             => Task.Run(() =>
             {
-                if (_imageData == null || !_isLoaded)
-                    throw new InvalidOperationException("Image must be opened before adding folders.");
-
                 var progressTracker = new OperationProgressTracker(hostFolderPath, totalBytes, progress);
-                AddHostDirectoryInternal(targetDirectory, hostFolderPath, progressTracker);
-                ParseFatFilesystem();
+                RunImageBatch(() => AddHostDirectoryInternal(targetDirectory, hostFolderPath, progressTracker), "adding folders");
                 progressTracker.ReportCompleted();
             });
 
         private void AddHostDirectoryInternal(string targetDirectory, string hostFolderPath, OperationProgressTracker? progressTracker)
         {
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData!, (int)partitionByteOffset, 512));
             if (!TryResolveDirectory(targetDirectory, bpb, out var targetLocation))
                 throw new InvalidOperationException($"Directory '{targetDirectory}' not found on the disk image.");
@@ -1777,6 +1777,7 @@ namespace NetImage.Workers
         private uint FindDirectoryCluster(DirectoryLocation directory, string name, Bpb bpb)
         {
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             foreach (var offset in EnumerateDirectoryEntryOffsets(directory, bpb))
             {
@@ -1796,7 +1797,7 @@ namespace NetImage.Workers
                 if ((entry[11] & 0x08) != 0) continue; // volume label
 
                 // Try to get LFN name for comparison
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var entryName = longName ?? shortName;
 
                 if (IsDirectoryEntry(entry) && entryName.Equals(name, StringComparison.OrdinalIgnoreCase))
@@ -2009,6 +2010,7 @@ namespace NetImage.Workers
         private bool TryFindFileEntry(DirectoryLocation directory, string fileName, Bpb bpb, out int entryOffset, out uint firstCluster, out uint fileSize)
         {
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             foreach (var offset in EnumerateDirectoryEntryOffsets(directory, bpb))
             {
@@ -2032,7 +2034,7 @@ namespace NetImage.Workers
                 if (shortName == "." || shortName == "..")
                     continue;
 
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var name = longName ?? shortName;
 
                 if (name.Equals(fileName, StringComparison.OrdinalIgnoreCase))
@@ -2056,8 +2058,18 @@ namespace NetImage.Workers
             return false;
         }
 
-        private void CreateDirectoryEntry(DirectoryLocation directory, string fileName, uint fileSize, uint firstCluster, bool isDirectory, Bpb bpb)
+        private void CreateDirectoryEntry(
+            DirectoryLocation directory,
+            string fileName,
+            uint fileSize,
+            uint firstCluster,
+            bool isDirectory,
+            Bpb bpb,
+            byte[]? sourceEntryMetadata = null)
         {
+            if (sourceEntryMetadata is { Length: < 26 })
+                throw new ArgumentException("Source entry metadata must contain a full FAT directory entry.", nameof(sourceEntryMetadata));
+
             // Reject a duplicate name before any directory slot is claimed so a rejected add never mutates the image.
             ThrowIfNameCollision(directory, fileName, bpb);
 
@@ -2115,6 +2127,19 @@ namespace NetImage.Workers
                 }
 
                 WriteEntryChain(runOffsets, fileName, shortName, fileSize, firstCluster, isDirectory, lfnEntriesNeeded);
+
+                if (sourceEntryMetadata != null)
+                {
+                    // WriteEntryChain emits fresh attribute/timestamp defaults. A move reuses the source cluster chain,
+                    // so copy the source entry's metadata onto its short entry. Bytes 20-21 are skipped deliberately:
+                    // they hold the high cluster word and are owned by the cluster fields written above.
+                    var destinationEntry = _imageData!.AsSpan(runOffsets[lfnEntriesNeeded], 32);
+                    destinationEntry[11] = sourceEntryMetadata[11];
+                    destinationEntry[13] = sourceEntryMetadata[13];
+                    sourceEntryMetadata.AsSpan(14, 6).CopyTo(destinationEntry.Slice(14, 6));
+                    sourceEntryMetadata.AsSpan(22, 4).CopyTo(destinationEntry.Slice(22, 4));
+                }
+
                 if (endMarkerOffset >= 0)
                     _imageData![endMarkerOffset] = 0x00;
             }
@@ -2216,96 +2241,18 @@ namespace NetImage.Workers
         private void WriteLfNEntries(IReadOnlyList<int> entryOffsets, string longName, byte[] shortNameBytes, int lfnEntriesNeeded)
         {
             var imageData = _imageData!;
-            byte checksum = CalculateChecksum(shortNameBytes.AsSpan());
+            var checksum = FatNameCodec.CalculateChecksum(shortNameBytes);
 
             for (int entryNum = 1; entryNum <= lfnEntriesNeeded; entryNum++)
             {
-                // The entries are given in directory order, so the farthest entry is the first one.
-                int entryOffset = entryOffsets[lfnEntriesNeeded - entryNum];
-
-                // Clear the entry
-                Array.Clear(imageData, entryOffset, 32);
-
-                // Set sequence number. The LAST flag belongs on the farthest entry (highest sequence number).
-                byte sequenceByte = (byte)entryNum;
-                if (entryNum == lfnEntriesNeeded)
-                    sequenceByte |= 0x40; // Last LFN entry flag
-                imageData[entryOffset] = sequenceByte;
-
-                // Set attribute to LFN (0x0F)
-                imageData[entryOffset + 11] = ATTR_LFN;
-
-                // Calculate which characters go in this entry
-                int charStart = (entryNum - 1) * LFN_CHARS_PER_ENTRY;
-
-                // Part 1: 5 characters at offsets 1-10
-                for (int i = 0; i < LFN_NAME_PART1_SIZE; i++)
-                {
-                    int charIdx = charStart + i;
-                    if (charIdx < longName.Length)
-                    {
-                        var bytes = BitConverter.GetBytes((ushort)longName[charIdx]);
-                        imageData[entryOffset + 1 + i * 2] = bytes[0];
-                        imageData[entryOffset + 1 + i * 2 + 1] = bytes[1];
-                    }
-                    else if (charIdx == longName.Length)
-                    {
-                        imageData[entryOffset + 1 + i * 2] = 0x00;
-                        imageData[entryOffset + 1 + i * 2 + 1] = 0x00;
-                    }
-                    else
-                    {
-                        imageData[entryOffset + 1 + i * 2] = 0xFF;
-                        imageData[entryOffset + 1 + i * 2 + 1] = 0xFF;
-                    }
-                }
-
-                // Part 2: 6 characters at offsets 14-25
-                for (int i = 0; i < LFN_NAME_PART2_SIZE; i++)
-                {
-                    int charIdx = charStart + LFN_NAME_PART1_SIZE + i;
-                    if (charIdx < longName.Length)
-                    {
-                        var bytes = BitConverter.GetBytes((ushort)longName[charIdx]);
-                        imageData[entryOffset + 14 + i * 2] = bytes[0];
-                        imageData[entryOffset + 14 + i * 2 + 1] = bytes[1];
-                    }
-                    else if (charIdx == longName.Length)
-                    {
-                        imageData[entryOffset + 14 + i * 2] = 0x00;
-                        imageData[entryOffset + 14 + i * 2 + 1] = 0x00;
-                    }
-                    else
-                    {
-                        imageData[entryOffset + 14 + i * 2] = 0xFF;
-                        imageData[entryOffset + 14 + i * 2 + 1] = 0xFF;
-                    }
-                }
-
-                // Part 3: 2 characters at offsets 28-31
-                for (int i = 0; i < LFN_NAME_PART3_SIZE; i++)
-                {
-                    int charIdx = charStart + LFN_NAME_PART1_SIZE + LFN_NAME_PART2_SIZE + i;
-                    if (charIdx < longName.Length)
-                    {
-                        var bytes = BitConverter.GetBytes((ushort)longName[charIdx]);
-                        imageData[entryOffset + 28 + i * 2] = bytes[0];
-                        imageData[entryOffset + 28 + i * 2 + 1] = bytes[1];
-                    }
-                    else if (charIdx == longName.Length)
-                    {
-                        imageData[entryOffset + 28 + i * 2] = 0x00;
-                        imageData[entryOffset + 28 + i * 2 + 1] = 0x00;
-                    }
-                    else
-                    {
-                        imageData[entryOffset + 28 + i * 2] = 0xFF;
-                        imageData[entryOffset + 28 + i * 2 + 1] = 0xFF;
-                    }
-                }
-
-                // Set checksum at offset 13
-                imageData[entryOffset + 13] = checksum;
+                // Entries are supplied in directory order, so the farthest one is written first.
+                var entryOffset = entryOffsets[lfnEntriesNeeded - entryNum];
+                FatNameCodec.WriteLongNameEntry(
+                    imageData.AsSpan(entryOffset, 32),
+                    longName,
+                    entryNum,
+                    lfnEntriesNeeded,
+                    checksum);
             }
         }
 
@@ -2346,12 +2293,23 @@ namespace NetImage.Workers
             imageData[offset + 31] = sizeBytes[3];
         }
         public void DeleteEntry(string path)
-        {
-            if (_imageData == null || !_isLoaded)
-                throw new InvalidOperationException("Image must be opened before deleting files.");
+            => DeleteEntries(new[] { path });
 
-            var partitionByteOffset = _partitionStartSector * 512;
-            var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512));
+        /// <summary>
+        /// Deletes several paths as one atomic change. A descendant of another selected path is skipped because
+        /// deleting the ancestor already removes it; the parsed directory view is refreshed only once on success.
+        /// </summary>
+        public void DeleteEntries(IEnumerable<string> paths)
+            => RunImageBatch(() =>
+            {
+                foreach (var path in PrepareBatchPaths(paths))
+                    DeleteEntryCore(path);
+            }, "deleting files");
+
+        private void DeleteEntryCore(string path)
+        {
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
+            var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData!, (int)partitionByteOffset, 512));
 
             var lastSlash = path.LastIndexOf('\\');
             var targetDirectory = lastSlash >= 0 ? path.Substring(0, lastSlash) : string.Empty;
@@ -2361,8 +2319,6 @@ namespace NetImage.Workers
                 throw new FileNotFoundException($"Directory '{targetDirectory}' not found on the disk image.");
 
             DeleteEntryInternal(currentDirectory, name, bpb);
-
-            ParseFatFilesystem();
         }
 
         public void RenameEntry(string path, string newName)
@@ -2373,7 +2329,7 @@ namespace NetImage.Workers
             if (string.IsNullOrWhiteSpace(newName))
                 throw new ArgumentException("New name cannot be empty.");
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512));
 
             var lastSlash = path.LastIndexOf('\\');
@@ -2400,7 +2356,7 @@ namespace NetImage.Workers
             if (newLabel == null)
                 newLabel = string.Empty;
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512));
 
             var rootDirOffset = partitionByteOffset +
@@ -2483,6 +2439,22 @@ namespace NetImage.Workers
         /// <param name="sourcePath">Full path to the source file inside the image.</param>
         /// <param name="targetDirectory">Target directory path (empty string for root).</param>
         public void MoveEntry(string sourcePath, string targetDirectory)
+            => MoveEntryCore(sourcePath, targetDirectory);
+
+        /// <summary>
+        /// Deletes several files from their current paths and recreates them in <paramref name="targetDirectory"/>
+        /// as one atomic change. Every path is validated against the same pre-move image, and the directory view is
+        /// rebuilt once after the whole batch succeeds.
+        /// </summary>
+        public void MoveEntries(IEnumerable<string> paths, string targetDirectory)
+            => RunImageBatch(() =>
+            {
+                var target = targetDirectory == null ? string.Empty : NormalizeImagePath(targetDirectory);
+                foreach (var path in PrepareBatchPaths(paths))
+                    MoveEntryCore(path, target, parse: false);
+            }, "moving files");
+
+        private void MoveEntryCore(string sourcePath, string targetDirectory, bool parse = true)
         {
             if (_imageData == null || !_isLoaded)
                 throw new InvalidOperationException("Image must be opened before moving files.");
@@ -2491,14 +2463,17 @@ namespace NetImage.Workers
             var sourceDirectory = lastSlash >= 0 ? sourcePath.Substring(0, lastSlash) : string.Empty;
             var fileName = lastSlash >= 0 ? sourcePath.Substring(lastSlash + 1) : sourcePath;
 
-            // If moving within the same directory, just rename
+            // If moving within the same directory, just rename. Batch callers suppress the nested reparse because
+            // the enclosing batch rebuilds the parsed view once after every move has completed.
             if (sourceDirectory.Equals(targetDirectory, StringComparison.OrdinalIgnoreCase))
             {
-                RenameEntry(sourcePath, fileName);
+                if (parse)
+                    RenameEntry(sourcePath, fileName);
+
                 return;
             }
 
-            var partitionByteOffset = _partitionStartSector * 512;
+            var partitionByteOffset = _partitionStartSector * BytesPerSector;
             var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512));
 
             // Validate every precondition up front so a move that cannot complete never touches the image.
@@ -2517,21 +2492,27 @@ namespace NetImage.Workers
             // clusters are reallocated. Creation is transactional and chain-aware: it grows the target directory as
             // needed and, on any failure, rolls back its own directory bytes and appended clusters. Until this returns
             // successfully the source entry is untouched, so a move that cannot complete never loses the file.
-            CreateDirectoryEntry(targetDir, fileName, fileSize, firstCluster, false, bpb);
+            // Capture the source entry before it is deleted so the destination inherits its exact attribute bits
+            // and all FAT timestamp fields instead of freshly generated defaults.
+            var sourceEntryMetadata = _imageData!.AsSpan(sourceEntryOffset, 32).ToArray();
+            CreateDirectoryEntry(targetDir, fileName, fileSize, firstCluster, false, bpb, sourceEntryMetadata);
 
             // The destination entry now exists and is discoverable, so only the source's directory entries have to go.
             // The cluster chain is deliberately NOT freed here: it belongs to the destination entry.
-            foreach (var lfnOffset in GetLfNEntryOffsets(sourceDir, sourceEntryOffset, bpb))
+            var sourceIndex = CreateDirectoryEntryIndex(sourceDir, bpb);
+            foreach (var lfnOffset in GetLfNEntryOffsets(sourceDir, sourceEntryOffset, bpb, sourceIndex))
                 _imageData[lfnOffset] = 0xE5;
 
             _imageData[sourceEntryOffset] = 0xE5;
 
-            ParseFatFilesystem();
+            if (parse)
+                ParseFatFilesystem();
         }
 
         private void DeleteEntryInternal(DirectoryLocation directory, string name, Bpb bpb)
         {
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             System.Diagnostics.Debug.WriteLine($"DeleteEntryInternal: looking for '{name}' in directory starting at sector {directory.StartSector}");
 
@@ -2563,7 +2544,7 @@ namespace NetImage.Workers
                     continue;
 
                 // Try to get LFN name for comparison
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var compareName = longName ?? entryName;
 
                 // Check if this is the entry we're looking for
@@ -2587,7 +2568,7 @@ namespace NetImage.Workers
 
                     // Delete the LFN entries belonging to this short name entry. They are resolved through the
                     // directory's cluster chain instead of by stepping back 32 bytes at a time.
-                    foreach (var lfnOffset in GetLfNEntryOffsets(directory, offset, bpb))
+                    foreach (var lfnOffset in GetLfNEntryOffsets(directory, offset, bpb, directoryIndex))
                     {
                         imageData[lfnOffset] = 0xE5;
                     }
@@ -2619,6 +2600,7 @@ namespace NetImage.Workers
         private void RenameEntryInternal(DirectoryLocation directory, string oldName, string newName, Bpb bpb)
         {
             var imageData = _imageData!;
+            var directoryIndex = CreateDirectoryEntryIndex(directory, bpb);
 
             System.Diagnostics.Debug.WriteLine($"RenameEntryInternal: renaming '{oldName}' to '{newName}' in directory starting at sector {directory.StartSector}");
 
@@ -2645,13 +2627,13 @@ namespace NetImage.Workers
                     continue;
 
                 var entryName = DecodeEntryName(entry);
-                var longName = ReadLongFileName(directory, offset, bpb);
+                var longName = ReadLongFileName(directory, offset, bpb, directoryIndex);
                 var compareName = longName ?? entryName;
 
                 if (compareName.Equals(oldName, StringComparison.OrdinalIgnoreCase))
                 {
                     // Collect the existing LFN entries through the directory's cluster chain
-                    var lfnOffsets = GetLfNEntryOffsets(directory, offset, bpb);
+                    var lfnOffsets = GetLfNEntryOffsets(directory, offset, bpb, directoryIndex);
                     int lfnCount = lfnOffsets.Count;
 
                     // Calculate the final alias before deciding how many LFN slots preserve the requested name.
@@ -2930,6 +2912,7 @@ namespace NetImage.Workers
             long imageSize = (long)cylinders * heads * sectorsPerTrack * bytesPerSector;
             _imageData = new byte[imageSize];
             _partitionStartSector = 63; // Standard: first partition starts at sector 63
+            BytesPerSector = bytesPerSector;
 
             uint totalSectors = cylinders * heads * sectorsPerTrack;
             uint partitionSectors = totalSectors - _partitionStartSector;
@@ -3222,6 +3205,7 @@ namespace NetImage.Workers
 
             _imageData = new byte[imageSize];
             _partitionStartSector = 0;
+            BytesPerSector = 512;
             var totalSectors = (uint)(imageSize / 512);
 
             // Calculate FAT12 parameters
@@ -3427,49 +3411,52 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 throw new InvalidOperationException("Image must be opened before formatting.");
 
-            var partitionByteOffset = _partitionStartSector * 512;
-            var bootSectorSpan = new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512);
-            var bpb = ParseBpb(bootSectorSpan);
-
-            // 1. Clear FAT and Root Directory
-            var fatStartOffset = (int)((_partitionStartSector + bpb.ReservedSectors) * bpb.BytesPerSector);
-            var fatSizeBytes = (int)(bpb.NumFats * bpb.SectorsPerFat * bpb.BytesPerSector);
-
-            var rootDirStartOffset = fatStartOffset + fatSizeBytes;
-            var rootDirSectors = ((bpb.RootDirEntries * 32) + (bpb.BytesPerSector - 1)) / bpb.BytesPerSector;
-            var rootDirSizeBytes = (int)(rootDirSectors * bpb.BytesPerSector);
-
-            if (fatStartOffset + fatSizeBytes + rootDirSizeBytes > _imageData.Length)
-                throw new InvalidOperationException("Calculated FAT/Root Directory size exceeds image capacity.");
-
-            Array.Clear(_imageData, fatStartOffset, fatSizeBytes + rootDirSizeBytes);
-
-            // 2. Re-initialize FAT Reserved Clusters
-            for (byte fatNum = 0; fatNum < bpb.NumFats; fatNum++)
-            {
-                var currentFatOffset = fatStartOffset + (int)(fatNum * bpb.SectorsPerFat * bpb.BytesPerSector);
-
-                if (IsFat12(bpb))
+            // The helper reparses exactly once; a non-loaded result is converted to the format-specific failure below.
+            RunImageTransaction(
+                () =>
                 {
-                    _imageData[currentFatOffset] = bpb.MediaDescriptor;
-                    _imageData[currentFatOffset + 1] = 0xFF;
-                    _imageData[currentFatOffset + 2] = 0xFF;
-                }
-                else
-                {
-                    // Reserved FAT16 entries (clusters 0 and 1); data cluster 2 stays free.
-                    WriteReservedFat16Entries(currentFatOffset, bpb.MediaDescriptor);
-                }
-            }
+                    var partitionByteOffset = _partitionStartSector * BytesPerSector;
+                    var bootSectorSpan = new ReadOnlySpan<byte>(_imageData, (int)partitionByteOffset, 512);
+                    var bpb = ParseBpb(bootSectorSpan);
 
-            // 3. Re-create Volume Label entry if it existed
-            if (!string.IsNullOrEmpty(VolumeLabel))
-            {
-                CreateVolumeLabelEntry(_imageData.AsSpan(rootDirStartOffset), VolumeLabel);
-            }
+                    // 1. Clear FAT and Root Directory
+                    var fatStartOffset = (int)((_partitionStartSector + bpb.ReservedSectors) * bpb.BytesPerSector);
+                    var fatSizeBytes = (int)(bpb.NumFats * bpb.SectorsPerFat * bpb.BytesPerSector);
 
-            // 4. Reload
-            ParseFatFilesystem();
+                    var rootDirStartOffset = fatStartOffset + fatSizeBytes;
+                    var rootDirSectors = ((bpb.RootDirEntries * 32) + (bpb.BytesPerSector - 1)) / bpb.BytesPerSector;
+                    var rootDirSizeBytes = (int)(rootDirSectors * bpb.BytesPerSector);
+
+                    if (fatStartOffset + fatSizeBytes + rootDirSizeBytes > _imageData.Length)
+                        throw new InvalidOperationException("Calculated FAT/Root Directory size exceeds image capacity.");
+
+                    Array.Clear(_imageData, fatStartOffset, fatSizeBytes + rootDirSizeBytes);
+
+                    // 2. Re-initialize FAT Reserved Clusters at the partition's boot-sector offset.
+                    for (byte fatNum = 0; fatNum < bpb.NumFats; fatNum++)
+                    {
+                        var currentFatOffset = fatStartOffset + (int)(fatNum * bpb.SectorsPerFat * bpb.BytesPerSector);
+
+                        if (IsFat12(bpb))
+                        {
+                            _imageData[currentFatOffset] = bpb.MediaDescriptor;
+                            _imageData[currentFatOffset + 1] = 0xFF;
+                            _imageData[currentFatOffset + 2] = 0xFF;
+                        }
+                        else
+                        {
+                            // Reserved FAT16 entries (clusters 0 and 1); data cluster 2 stays free.
+                            WriteReservedFat16Entries(currentFatOffset, bpb.MediaDescriptor);
+                        }
+                    }
+
+                    // 3. Re-create Volume Label entry if it existed
+                    if (!string.IsNullOrEmpty(VolumeLabel))
+                        CreateVolumeLabelEntry(_imageData.AsSpan(rootDirStartOffset), VolumeLabel);
+                },
+                result => result == ParseResult.Loaded
+                    ? true
+                    : throw new InvalidOperationException("Formatting produced an invalid FAT filesystem."));
         }
 
         private sealed class OperationProgressTracker(string rootFolderPath, long totalBytes, IProgress<OperationProgress>? progress)
@@ -3507,11 +3494,42 @@ namespace NetImage.Workers
         }
 
         /// <summary>
+        /// Returns a 512-byte copy of the loaded image's boot sector without cloning
+        /// the entire image. The byte offset comes from <see cref="GetBootSectorOffset"/>.
+        /// </summary>
+        public byte[] GetBootSector()
+        {
+            if (_imageData == null)
+                throw new InvalidOperationException("No image data loaded.");
+
+            var offset = GetBootSectorOffset();
+            var bootSector = new byte[512];
+            Array.Copy(_imageData, offset, bootSector, 0, bootSector.Length);
+            return bootSector;
+        }
+
+        /// <summary>
         /// Returns the partition start sector (0 for raw FAT images, >0 for partitioned images).
         /// </summary>
         public uint GetPartitionStartSector()
         {
             return _partitionStartSector;
+        }
+
+        /// <summary>
+        /// Returns the byte offset of the loaded image's boot sector. This is the offset the UI should use when
+        /// reading or updating boot-sector bytes; it accounts for the BPB sector size and the MBR partition start.
+        /// </summary>
+        public int GetBootSectorOffset()
+        {
+            if (_imageData == null)
+                throw new InvalidOperationException("No image data loaded.");
+
+            var offset = (long)_partitionStartSector * BytesPerSector;
+            if (offset < 0 || offset + 512 > _imageData.Length)
+                throw new InvalidOperationException("Boot sector offset is outside the image.");
+
+            return checked((int)offset);
         }
 
         /// <summary>
@@ -3521,14 +3539,33 @@ namespace NetImage.Workers
         /// <param name="bootSector">The 512-byte boot sector data.</param>
         public void UpdateBootSector(int offset, byte[] bootSector)
         {
-            if (_imageData == null)
+            if (_imageData == null || !_isLoaded)
                 throw new InvalidOperationException("No image data loaded.");
             if (bootSector == null || bootSector.Length != 512)
-                throw new ArgumentException("Boot sector must be exactly 512 bytes.");
-            if (offset < 0 || offset + 512 > _imageData.Length)
-                throw new ArgumentOutOfRangeException(nameof(offset), "Boot sector offset is out of bounds.");
+                throw new ArgumentException("Boot sector must be exactly 512 bytes.", nameof(bootSector));
 
-            Array.Copy(bootSector, 0, _imageData, offset, 512);
+            var expectedOffset = checked((int)((long)_partitionStartSector * BytesPerSector));
+            if (offset != expectedOffset || offset < 0 || offset + 512 > _imageData.Length)
+                throw new ArgumentOutOfRangeException(nameof(offset), "Offset is not the loaded image's boot sector.");
+
+            // Parse into a candidate image first. The bytes and every derived field are restored if the edited
+            // sector is invalid, so a rejected edit never leaves a half-updated worker or an unreadable image.
+            RunImageTransaction(
+                () => Array.Copy(bootSector, 0, _imageData, offset, 512),
+                result =>
+                {
+                    if (result != ParseResult.Loaded || (long)_partitionStartSector * BytesPerSector != offset)
+                        throw new ArgumentException("The supplied boot sector is not a valid FAT12/FAT16 boot sector for this image.", nameof(bootSector));
+
+                    return true;
+                },
+                ex =>
+                {
+                    if (ex is ArgumentException)
+                        return;
+
+                    throw new ArgumentException("The supplied boot sector could not be applied to this image.", nameof(bootSector), ex);
+                });
         }
 
         /// <summary>
@@ -3541,134 +3578,103 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 return info;
 
-            var bytesPerSector = 512u;
-            var totalSectors = (_imageData.Length + 511) / 512;
-            info.TotalSectors = totalSectors;
             info.HasPartition = _partitionStartSector > 0;
             info.PartitionStartSector = _partitionStartSector;
 
-            // Initialize all sectors as reserved
-            info.SectorTypes = new SectorType[Math.Min(totalSectors, info.MaxSectorsToShow)];
-            for (int i = 0; i < info.SectorTypes.Length; i++)
-            {
-                info.SectorTypes[i] = SectorType.Reserved;
-            }
-
-            // Check if we have a valid FAT filesystem
             if (_fatType == null)
             {
-                // Mark all as free if no valid filesystem
-                for (int i = 0; i < info.SectorTypes.Length; i++)
-                {
-                    info.SectorTypes[i] = SectorType.Free;
-                }
+                var rawSectors = (_imageData.Length + 511) / 512;
+                info.TotalSectors = rawSectors;
+                info.BytesPerSector = 512;
+                info.SectorTypes = new SectorType[Math.Min(rawSectors, info.MaxSectorsToShow)];
+                Array.Fill(info.SectorTypes, SectorType.Free);
                 info.FreeSectors = info.SectorTypes.Length;
-                info.TotalFreeSectors = totalSectors;
+                info.TotalFreeSectors = rawSectors;
                 return info;
             }
 
-            var bootSectorOffset = _partitionStartSector * 512;
+            var bootSectorOffset = (long)_partitionStartSector * BytesPerSector;
             if (bootSectorOffset + 512 > _imageData.Length)
                 return info;
 
-            var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)bootSectorOffset, 512));
-            info.BytesPerSector = bpb.BytesPerSector;
+            var bootSector = new ReadOnlySpan<byte>(_imageData, (int)bootSectorOffset, 512);
+            if (!IsFatBootSector(bootSector))
+                return info;
+
+            var bpb = ParseBpb(bootSector);
+            var bytesPerSector = bpb.BytesPerSector;
+            var totalSectors = (uint)((_imageData.Length + (long)bytesPerSector - 1) / bytesPerSector);
+
+            info.TotalSectors = (int)totalSectors;
+            info.BytesPerSector = bytesPerSector;
             info.SectorsPerCluster = bpb.SectorsPerCluster;
-            bytesPerSector = bpb.BytesPerSector;
+            info.SectorTypes = new SectorType[(int)Math.Min(totalSectors, (uint)info.MaxSectorsToShow)];
+            Array.Fill(info.SectorTypes, SectorType.Reserved);
 
-            // Mark MBR sector if present (sector 0)
-            if (_partitionStartSector == 0)
-            {
-                // Raw FAT image - first sector is boot sector
-                info.SectorTypes[0] = SectorType.BootSector;
-            }
-            else
-            {
-                // Partitioned image - sector 0 contains MBR/partition table
-                info.SectorTypes[0] = SectorType.PartitionTable;
-            }
+            // Sector 0 is the MBR for a partitioned image and the boot sector for a raw filesystem.
+            info.SectorTypes[0] = _partitionStartSector == 0 ? SectorType.BootSector : SectorType.PartitionTable;
 
-            // Calculate filesystem structure
-            var partitionSectors = totalSectors - _partitionStartSector;
-            var fatStartSector = _partitionStartSector + bpb.ReservedSectors;
-            var rootDirStartSector = fatStartSector + (bpb.NumFats * bpb.SectorsPerFat);
+            var filesystemEndSector = (ulong)_partitionStartSector + GetTotalSectors(bpb);
+            var fatStartSector = (ulong)_partitionStartSector + bpb.ReservedSectors;
+            var rootDirStartSector = fatStartSector + ((ulong)bpb.NumFats * bpb.SectorsPerFat);
             var rootDirSectors = GetRootDirSizeSectors(bpb);
             var dataStartSector = rootDirStartSector + rootDirSectors;
-            var dataAreaSectors = Math.Max(0, totalSectors - (int)dataStartSector);
-            var totalDataClusters = bpb.SectorsPerCluster == 0 ? 0 : dataAreaSectors / bpb.SectorsPerCluster;
-            var usableDataSectors = totalDataClusters * bpb.SectorsPerCluster;
-            var dataEndSector = dataStartSector + (uint)usableDataSectors;
+            var usableDataSectors = (ulong)bpb.ClusterCount * bpb.SectorsPerCluster;
+            var dataEndSector = dataStartSector + usableDataSectors;
 
-            // Helper to check if sector index is within display bounds
-            bool IsInDisplayBounds(uint sector) => sector < (uint)info.SectorTypes.Length;
+            bool IsInDisplayBounds(ulong sector) => sector < (ulong)info.SectorTypes.Length;
 
-            // Mark reserved sectors (including boot sector within partition)
-            for (uint s = _partitionStartSector; s < _partitionStartSector + bpb.ReservedSectors && s < totalSectors; s++)
+            // Mark reserved sectors (including the boot sector inside the partition).
+            for (var s = (ulong)_partitionStartSector;
+                 s < (ulong)_partitionStartSector + bpb.ReservedSectors && s < filesystemEndSector;
+                 s++)
             {
                 if (!IsInDisplayBounds(s)) break;
-                if (s == _partitionStartSector)
-                {
-                    info.SectorTypes[s] = SectorType.BootSector;
-                }
-                else
-                {
-                    info.SectorTypes[s] = SectorType.Reserved;
-                }
+                info.SectorTypes[(int)s] = s == _partitionStartSector ? SectorType.BootSector : SectorType.Reserved;
             }
 
-            // Mark FAT sectors
-            for (uint fatNum = 0; fatNum < bpb.NumFats; fatNum++)
+            for (byte fatNum = 0; fatNum < bpb.NumFats; fatNum++)
             {
-                for (uint s = fatStartSector + (fatNum * bpb.SectorsPerFat);
-                     s < fatStartSector + ((fatNum + 1) * bpb.SectorsPerFat) && s < totalSectors; s++)
+                var fatBegin = fatStartSector + ((ulong)fatNum * bpb.SectorsPerFat);
+                var fatEnd = fatBegin + bpb.SectorsPerFat;
+                for (var s = fatBegin; s < fatEnd && s < filesystemEndSector; s++)
                 {
                     if (!IsInDisplayBounds(s)) break;
-                    info.SectorTypes[s] = SectorType.FatTable;
+                    info.SectorTypes[(int)s] = SectorType.FatTable;
                 }
             }
 
-            // Mark root directory sectors
-            for (uint s = rootDirStartSector; s < rootDirStartSector + rootDirSectors && s < totalSectors; s++)
+            for (var s = rootDirStartSector; s < rootDirStartSector + rootDirSectors && s < filesystemEndSector; s++)
             {
                 if (!IsInDisplayBounds(s)) break;
-                info.SectorTypes[s] = SectorType.RootDirectory;
+                info.SectorTypes[(int)s] = SectorType.RootDirectory;
             }
 
-            // Calculate allocated data sectors from FAT
-            var allocatedClusters = GetAllocatedClusters(bpb);
-
-            foreach (var cluster in allocatedClusters)
+            foreach (var cluster in GetAllocatedClusters(bpb))
             {
-                var startSector = dataStartSector + (cluster - 2) * bpb.SectorsPerCluster;
+                var startSector = dataStartSector + ((ulong)(cluster - 2) * bpb.SectorsPerCluster);
                 if (startSector >= dataEndSector)
-                {
                     continue;
-                }
 
-                info.TotalAllocatedSectors += (int)Math.Min(
-                    bpb.SectorsPerCluster,
-                    dataEndSector - startSector);
+                var sectorsInCluster = Math.Min((ulong)bpb.SectorsPerCluster, dataEndSector - startSector);
+                info.TotalAllocatedSectors += (int)sectorsInCluster;
 
-                for (uint i = 0; i < bpb.SectorsPerCluster && startSector + i < dataEndSector; i++)
+                for (var i = 0UL; i < sectorsInCluster; i++)
                 {
                     if (!IsInDisplayBounds(startSector + i)) break;
-                    info.SectorTypes[startSector + i] = SectorType.Allocated;
+                    info.SectorTypes[(int)(startSector + i)] = SectorType.Allocated;
                 }
             }
 
-            info.TotalFreeSectors = Math.Max(0, usableDataSectors - info.TotalAllocatedSectors);
+            info.TotalFreeSectors = (int)Math.Max(0UL, usableDataSectors - (ulong)info.TotalAllocatedSectors);
 
-            // Mark remaining sectors in data area as free (before counting)
-            for (uint s = dataStartSector; s < dataEndSector; s++)
+            for (var s = dataStartSector; s < dataEndSector; s++)
             {
                 if (!IsInDisplayBounds(s)) break;
-                if (info.SectorTypes[s] == SectorType.Reserved)
-                {
-                    info.SectorTypes[s] = SectorType.Free;
-                }
+                if (info.SectorTypes[(int)s] == SectorType.Reserved)
+                    info.SectorTypes[(int)s] = SectorType.Free;
             }
 
-            // Count sector types
             foreach (var type in info.SectorTypes)
             {
                 if (type == SectorType.Allocated)
@@ -3690,51 +3696,38 @@ namespace NetImage.Workers
             if (_imageData == null || !_isLoaded)
                 return info;
 
-            var totalSectors = (_imageData.Length + 511) / 512;
-            info.TotalSectors = totalSectors;
             info.HasPartition = _partitionStartSector > 0;
             info.PartitionStartSector = _partitionStartSector;
 
-            // Check if we have a valid FAT filesystem
             if (_fatType == null)
-            {
                 return info;
-            }
 
-            var bootSectorOffset = _partitionStartSector * 512;
+            var bootSectorOffset = (long)_partitionStartSector * BytesPerSector;
             if (bootSectorOffset + 512 > _imageData.Length)
                 return info;
 
-            var bpb = ParseBpb(new ReadOnlySpan<byte>(_imageData, (int)bootSectorOffset, 512));
+            var bootSector = new ReadOnlySpan<byte>(_imageData, (int)bootSectorOffset, 512);
+            if (!IsFatBootSector(bootSector))
+                return info;
+
+            var bpb = ParseBpb(bootSector);
             info.BytesPerSector = bpb.BytesPerSector;
             info.SectorsPerCluster = bpb.SectorsPerCluster;
+            info.TotalSectors = (int)((_imageData.Length + (long)bpb.BytesPerSector - 1) / bpb.BytesPerSector);
 
-            // Calculate filesystem structure based on actual image size
-            var fatStartSector = _partitionStartSector + bpb.ReservedSectors;
-            var rootDirStartSector = fatStartSector + (bpb.NumFats * bpb.SectorsPerFat);
-            var rootDirSectors = GetRootDirSizeSectors(bpb);
-            var dataStartSector = rootDirStartSector + rootDirSectors;
-            var dataSectors = totalSectors - dataStartSector;
-            if (dataSectors < 0) dataSectors = 0;
-
-            var totalClusters = (int)(dataSectors / bpb.SectorsPerCluster);
+            // Use the BPB's validated data-cluster count so trailing bytes beyond the declared filesystem are not
+            // misreported as usable clusters.
+            var totalClusters = (int)bpb.ClusterCount;
             info.TotalClusters = totalClusters;
             var clustersToShow = Math.Min(totalClusters, info.MaxClustersToShow);
 
-            // Initialize all clusters as free
             info.ClusterTypes = new SectorType[clustersToShow];
-            for (int i = 0; i < clustersToShow; i++)
-            {
-                info.ClusterTypes[i] = SectorType.Free;
-            }
+            Array.Fill(info.ClusterTypes, SectorType.Free);
 
-            // Get allocated clusters and mark them
-            var allocatedClusters = GetAllocatedClusters(bpb);
-            foreach (var cluster in allocatedClusters)
+            foreach (var cluster in GetAllocatedClusters(bpb))
             {
-                // Cluster numbers start at 2, array index starts at 0
                 var index = (int)(cluster - 2);
-                if (index < info.ClusterTypes.Length)
+                if (index >= 0 && index < info.ClusterTypes.Length)
                 {
                     info.ClusterTypes[index] = SectorType.Allocated;
                     info.AllocatedClusters++;
@@ -3742,8 +3735,7 @@ namespace NetImage.Workers
                 info.TotalAllocatedClusters++;
             }
 
-            // Count free clusters (both display and total)
-            info.FreeClusters = (int)(clustersToShow - info.AllocatedClusters);
+            info.FreeClusters = clustersToShow - info.AllocatedClusters;
             info.TotalFreeClusters = info.TotalClusters - info.TotalAllocatedClusters;
 
             return info;
@@ -3757,28 +3749,17 @@ namespace NetImage.Workers
             var allocated = new List<uint>();
             var fatStartSector = _partitionStartSector + bpb.ReservedSectors;
             var fatStartOffset = (int)(fatStartSector * bpb.BytesPerSector);
-            var fatSize = (int)(bpb.SectorsPerFat * bpb.BytesPerSector);
+            var fatEndOffset = fatStartOffset + (int)(bpb.SectorsPerFat * bpb.BytesPerSector);
+            var clusterLimit = bpb.ClusterCount + 2;
 
-            // Calculate actual cluster count based on image size
-            var totalSectors = (_imageData!.Length + 511) / 512;
-            var rootDirStartSector = fatStartSector + (bpb.NumFats * bpb.SectorsPerFat);
-            var rootDirSectors = GetRootDirSizeSectors(bpb);
-            var dataStartSector = rootDirStartSector + rootDirSectors;
-            var dataSectors = totalSectors - dataStartSector;
-            if (dataSectors < 0) dataSectors = 0;
-            var actualClusterCount = (uint)(dataSectors / bpb.SectorsPerCluster) + 2;
-
-            // Use the larger of BPB cluster count or actual cluster count
-            var clusterCount = Math.Max(bpb.ClusterCount + 2, actualClusterCount);
-
-            for (uint cluster = 2; cluster < clusterCount; cluster++)
+            for (uint cluster = 2; cluster < clusterLimit; cluster++)
             {
                 uint fatValue;
 
                 if (IsFat12(bpb))
                 {
                     var fatEntryStart = fatStartOffset + (int)(cluster * 3 / 2);
-                    if (fatEntryStart + 2 > _imageData!.Length)
+                    if (fatEntryStart + 2 > fatEndOffset || fatEntryStart + 2 > _imageData!.Length)
                         break;
 
                     var rawValue = _imageData[fatEntryStart] | (_imageData[fatEntryStart + 1] << 8);
@@ -3787,18 +3768,15 @@ namespace NetImage.Workers
                 else // FAT16
                 {
                     var fatEntryStart = fatStartOffset + (int)(cluster * 2);
-                    if (fatEntryStart + 2 > _imageData!.Length)
+                    if (fatEntryStart + 2 > fatEndOffset || fatEntryStart + 2 > _imageData!.Length)
                         break;
 
                     fatValue = BitConverter.ToUInt16(_imageData.AsSpan(fatEntryStart, 2));
                 }
 
-                // Check if this cluster is allocated (not free)
-                // A cluster is allocated if its FAT entry is non-zero
+                // A cluster is allocated when its FAT entry is non-zero.
                 if (fatValue != 0)
-                {
                     allocated.Add(cluster);
-                }
             }
 
             return allocated;

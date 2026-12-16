@@ -1,7 +1,5 @@
-using Microsoft.Win32;
 using NetImage.Models;
 using NetImage.Utils;
-using NetImage.Views;
 using NetImage.Workers;
 using System;
 using System.Collections.Generic;
@@ -29,7 +27,6 @@ namespace NetImage.ViewModels
         private TreeItem? _currentFolder;
         private TreeItem? _selectedItem;
         private readonly ObservableCollection<TreeItem> _selectedItems = new();
-        private bool _canSaveCurrentImage;
         private bool _hasUnsavedChanges;
         private bool _isBusy;
         private bool _hasImageError;
@@ -38,10 +35,23 @@ namespace NetImage.ViewModels
         private bool _isProgressIndeterminate;
         private double _progressValue;
         private string _progressText = string.Empty;
+        private bool _isSaveInProgress;
+        private bool _isCloseInProgress;
         private readonly Func<string?> _promptForSavePath;
 
         public event EventHandler<string>? AddError;
         public event EventHandler<string>? NewImageError;
+
+        // Dialog requests. The view owns all WPF dialog types; the view model only
+        // asks for a result through these events (see AGENTS.md MVVM rules).
+        public event EventHandler<NewImageRequestEventArgs>? NewImageRequested;
+        public event EventHandler<OpenFileRequestEventArgs>? OpenFileRequested;
+        public event EventHandler<SaveFileRequestEventArgs>? SaveFileRequested;
+        public event EventHandler<FolderBrowseRequestEventArgs>? FolderBrowseRequested;
+        public event EventHandler<FileEditRequestEventArgs>? FileEditRequested;
+        public event EventHandler<BootSectorEditRequestEventArgs>? BootSectorEditRequested;
+        public event EventHandler<ImageMapRequestEventArgs>? ImageMapRequested;
+        public event EventHandler<PartitionsRequestEventArgs>? PartitionsRequested;
 
         public event EventHandler<CreateFolderRequestEventArgs>? CreateFolderRequested;
         public event EventHandler<AboutRequestEventArgs>? AboutRequested;
@@ -88,17 +98,41 @@ namespace NetImage.ViewModels
                     ? System.IO.Path.GetFileName(_imageWorker.FilePath)
                     : "newdisk.img";
 
-                var saveFileDialog = new SaveFileDialog
-                {
-                    Title = "Save Disk Image As",
-                    Filter = "Disk Image Files|*.ima;*.img|All Files|*.*",
-                    FileName = fileName
-                };
-
-                return saveFileDialog.ShowDialog() == true ? saveFileDialog.FileName : null;
+                return PromptForSaveFile("Save Disk Image As", fileName);
             };
 
             System.Text.Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        }
+
+        /// <summary>Returns the standard disk-image file filter used by save dialogs.</summary>
+        private const string DiskImageFilter = "Disk Image Files|*.ima;*.img|All Files|*.*";
+
+        private string? PromptForOpenFile(string title, string filter)
+        {
+            var args = new OpenFileRequestEventArgs(title, filter);
+            OpenFileRequested?.Invoke(this, args);
+            return string.IsNullOrEmpty(args.FileName) ? null : args.FileName;
+        }
+
+        private string? PromptForSaveFile(string title, string fileName)
+        {
+            var args = new SaveFileRequestEventArgs(title, DiskImageFilter, fileName);
+            SaveFileRequested?.Invoke(this, args);
+            return args.Confirmed && !string.IsNullOrEmpty(args.FileName) ? args.FileName : null;
+        }
+
+        private string? PromptForFolder(string title)
+        {
+            var args = new FolderBrowseRequestEventArgs(title);
+            FolderBrowseRequested?.Invoke(this, args);
+            return string.IsNullOrEmpty(args.FolderName) ? null : args.FolderName;
+        }
+
+        private NewImageRequestEventArgs RequestNewImage()
+        {
+            var args = new NewImageRequestEventArgs();
+            NewImageRequested?.Invoke(this, args);
+            return args;
         }
 
         public ActionCommand AboutCommand { get; }
@@ -324,7 +358,9 @@ namespace NetImage.ViewModels
             ".PRN", ".PS", ".PCL", ".EOT", ".CAB"
         };
 
-        private async void ExecuteNew(object? parameter)
+        private async void ExecuteNew(object? parameter) => await ExecuteNewAsync();
+
+        private async Task ExecuteNewAsync()
         {
             if (_imageWorker != null && _hasUnsavedChanges)
             {
@@ -338,36 +374,37 @@ namespace NetImage.ViewModels
                     return;
             }
 
-            var dialog = new NewDiskImageDialog();
-            if (dialog.ShowDialog() != true || dialog.SelectedSize == 0)
+            var request = RequestNewImage();
+            if (!request.Confirmed || request.SelectedSize == 0)
                 return;
 
             // Create new image worker with blank FAT image, keeping the previous state so a failed
             // creation can be rolled back instead of leaving a half-initialized image in place.
             var previousWorker = _imageWorker;
-            var previousCanSaveCurrentImage = _canSaveCurrentImage;
             var previousHasUnsavedChanges = _hasUnsavedChanges;
 
             try
             {
-                _imageWorker = new DiskImageWorker(string.Empty);
+                var worker = new DiskImageWorker(string.Empty);
 
-                if (dialog.IsHardDisk)
+                if (request.IsHardDisk)
                 {
-                    _imageWorker.CreateHardDiskImage(dialog.Cylinders, dialog.Heads, dialog.SectorsPerTrack, "DISK");
+                    await Task.Run(() => worker.CreateHardDiskImage(request.Cylinders, request.Heads, request.SectorsPerTrack, "DISK"));
                 }
                 else
                 {
-                    _imageWorker.CreateBlankImage(dialog.SelectedSize, "DISK");
+                    await Task.Run(() => worker.CreateBlankImage(request.SelectedSize, "DISK"));
                 }
 
-                _canSaveCurrentImage = false;
-                _hasUnsavedChanges = false;
+                _imageWorker = worker;
+                HasUnsavedChanges = false;
+                HasImageError = false;
+                ImageErrorMessage = string.Empty;
+                ResetProgress();
             }
             catch (Exception ex)
             {
                 _imageWorker = previousWorker;
-                _canSaveCurrentImage = previousCanSaveCurrentImage;
                 HasUnsavedChanges = previousHasUnsavedChanges;
 
                 BuildTreeView();
@@ -382,10 +419,10 @@ namespace NetImage.ViewModels
             RefreshDiskSpaceText();
             UpdateCommandStates();
 
-            var sizeMB = dialog.SelectedSize / (1024.0 * 1024.0);
-            StatusText = dialog.IsHardDisk
-                ? $"New {sizeMB:F2} MB hard disk image created ({dialog.Cylinders}x{dialog.Heads}x{dialog.SectorsPerTrack})"
-                : $"New {dialog.SelectedSize / 1024} KB floppy disk image created";
+            var sizeMB = request.SelectedSize / (1024.0 * 1024.0);
+            StatusText = request.IsHardDisk
+                ? $"New {sizeMB:F2} MB hard disk image created ({request.Cylinders}x{request.Heads}x{request.SectorsPerTrack})"
+                : $"New {request.SelectedSize / 1024} KB floppy disk image created";
         }
 
         private void ExecuteAbout(object? parameter)
@@ -393,7 +430,9 @@ namespace NetImage.ViewModels
             AboutRequested?.Invoke(this, new AboutRequestEventArgs(ApplicationName, ApplicationVersion, RepositoryUrl));
         }
 
-        private async void ExecuteOpen(object? parameter)
+        private async void ExecuteOpen(object? parameter) => await ExecuteOpenAsync();
+
+        private async Task ExecuteOpenAsync()
         {
             if (_imageWorker != null && _hasUnsavedChanges)
             {
@@ -407,14 +446,10 @@ namespace NetImage.ViewModels
                     return;
             }
 
-            var openFileDialog = new OpenFileDialog
+            var fileName = PromptForOpenFile("Open Disk Image", DiskImageFilter);
+            if (!string.IsNullOrEmpty(fileName))
             {
-                Filter = "Disk Image Files|*.ima;*.img|All Files|*.*"
-            };
-
-            if (openFileDialog.ShowDialog() == true)
-            {
-                await OpenImageFileAsync(openFileDialog.FileName);
+                await OpenImageFileAsync(fileName);
             }
         }
 
@@ -428,7 +463,7 @@ namespace NetImage.ViewModels
             {
                 await RunBusyOperationAsync(
                     "Opening image...",
-                    () => Task.Run(async () => await worker.OpenAsync()),
+                    () => Task.Run(() => worker.OpenAsync()),
                     progressText: System.IO.Path.GetFileName(filePath));
             }
             catch (Exception ex)
@@ -451,10 +486,14 @@ namespace NetImage.ViewModels
                 return;
             }
 
+            // A successful open replaces all previous state; never carry a stale
+            // dirty flag, progress display, or selection into the new image.
+            _imageWorker = worker;
+            HasUnsavedChanges = false;
             HasImageError = false;
             ImageErrorMessage = string.Empty;
-            _imageWorker = worker;
-            _canSaveCurrentImage = true;
+            ResetProgress();
+            ClearSelectedItems();
             BuildTreeView();
             RefreshDiskSpaceText();
             UpdateCommandStates();
@@ -618,39 +657,63 @@ namespace NetImage.ViewModels
             }
         }
 
-        private async void ExecuteClose(object? parameter)
+        private async void ExecuteClose(object? parameter) => await CloseImageAsync();
+
+        /// <summary>
+        /// Closes the current image, saving first when the view requests it.
+        /// Returns true when the image was closed (or no image was open) and false
+        /// when the user cancelled or saving failed. Callers such as the window
+        /// closing handler can await this instead of guessing when the save finished.
+        /// </summary>
+        public async Task<bool> CloseImageAsync()
         {
+            // Never start a second close while one is pending, and never race a
+            // save (including the one started by SaveImageAsync) against closing.
+            if (_isCloseInProgress || _isSaveInProgress || IsBusy)
+                return false;
+
             if (_imageWorker == null)
-                return;
+                return true;
 
-            if (_hasUnsavedChanges)
+            _isCloseInProgress = true;
+            try
             {
-                var args = new CloseImageRequestEventArgs();
-                CloseImageRequested?.Invoke(this, args);
+                if (_hasUnsavedChanges)
+                {
+                    var args = new CloseImageRequestEventArgs();
+                    CloseImageRequested?.Invoke(this, args);
 
-                if (!args.AllowClose)
-                    return;
+                    if (!args.AllowClose)
+                        return false;
 
-                if (args.SaveChanges && !await SaveCurrentImageBeforeDiscardingAsync())
-                    return;
+                    if (args.SaveChanges && !await SaveCurrentImageBeforeDiscardingAsync())
+                        return false;
+                }
+
+                _imageWorker = null;
+                HasUnsavedChanges = false;
+                HasImageError = false;
+                ImageErrorMessage = string.Empty;
+                TreeItems.Clear();
+                CurrentFolder = null;
+                SelectedItem = null;
+                ClearSelectedItems();
+                ClearDiskSpaceText();
+                FilesystemTypeText = string.Empty;
+                ResetProgress();
+                UpdateCommandStates();
+                StatusText = "Ready";
+                return true;
             }
-
-            _imageWorker = null;
-            _canSaveCurrentImage = false;
-            _hasUnsavedChanges = false;
-            HasImageError = false;
-            ImageErrorMessage = string.Empty;
-            TreeItems.Clear();
-            CurrentFolder = null;
-            SelectedItem = null;
-            ClearDiskSpaceText();
-            FilesystemTypeText = string.Empty;
-            ResetProgress();
-            UpdateCommandStates();
-            StatusText = "Ready";
+            finally
+            {
+                _isCloseInProgress = false;
+            }
         }
 
-        private async void ExecuteCreateFolder(object? parameter)
+        private async void ExecuteCreateFolder(object? parameter) => await ExecuteCreateFolderAsync();
+
+        private async Task ExecuteCreateFolderAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
@@ -685,22 +748,18 @@ namespace NetImage.ViewModels
             StatusText = $"Created folder '{args.FolderName}' in {location}";
         }
 
-        private async void ExecuteAdd(object? parameter)
+        private async void ExecuteAdd(object? parameter) => await ExecuteAddAsync();
+
+        private async Task ExecuteAddAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
 
             var worker = _imageWorker;
-            var openFileDialog = new OpenFileDialog
-            {
-                Title = "Select file to add to disk image",
-                Filter = "All Files|*.*"
-            };
-
-            if (openFileDialog.ShowDialog() != true)
+            var hostPath = PromptForOpenFile("Select file to add to disk image", "All Files|*.*");
+            if (string.IsNullOrEmpty(hostPath))
                 return;
 
-            var hostPath = openFileDialog.FileName;
             var fileName = System.IO.Path.GetFileName(hostPath);
             var targetDir = GetSelectedFolderPath();
 
@@ -735,21 +794,18 @@ namespace NetImage.ViewModels
             StatusText = $"Added '{fileName}' to {location}";
         }
 
-        private async void ExecuteAddFolder(object? parameter)
+        private async void ExecuteAddFolder(object? parameter) => await ExecuteAddFolderAsync();
+
+        private async Task ExecuteAddFolderAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
 
             var worker = _imageWorker;
-            var folderDialog = new OpenFolderDialog
-            {
-                Title = "Select folder to add to disk image"
-            };
-
-            if (folderDialog.ShowDialog() != true)
+            var hostPath = PromptForFolder("Select folder to add to disk image");
+            if (string.IsNullOrEmpty(hostPath))
                 return;
 
-            var hostPath = folderDialog.FolderName;
             var folderName = new DirectoryInfo(hostPath).Name;
 
             var targetDir = GetSelectedFolderPath();
@@ -790,7 +846,9 @@ namespace NetImage.ViewModels
             StatusText = $"Added folder '{folderName}' to {location}";
         }
 
-        private async void ExecuteDelete(object? parameter)
+        private async void ExecuteDelete(object? parameter) => await ExecuteDeleteAsync();
+
+        private async Task ExecuteDeleteAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
@@ -816,15 +874,10 @@ namespace NetImage.ViewModels
 
             try
             {
+                var paths = itemsToDelete.Select(item => item.Path).ToList();
                 await RunBusyOperationAsync(
                     "Deleting...",
-                    async () =>
-                    {
-                        foreach (var item in itemsToDelete)
-                        {
-                            worker.DeleteEntry(item.Path);
-                        }
-                    },
+                    () => Task.Run(() => worker.DeleteEntries(paths)),
                     isIndeterminate: true,
                     progressText: itemsToDelete.Count > 1 ? $"{itemsToDelete.Count} items" : itemsToDelete[0].Name);
             }
@@ -863,15 +916,10 @@ namespace NetImage.ViewModels
 
             try
             {
+                var paths = filesToMove.Select(item => item.Path).ToList();
                 await RunBusyOperationAsync(
                     "Moving...",
-                    () => Task.Run(() =>
-                    {
-                        foreach (var item in filesToMove)
-                        {
-                            worker.MoveEntry(item.Path, targetDirectory);
-                        }
-                    }),
+                    () => Task.Run(() => worker.MoveEntries(paths, targetDirectory)),
                     isIndeterminate: true,
                     progressText: filesToMove.Count > 1 ? $"{filesToMove.Count} files" : filesToMove[0].Name);
             }
@@ -889,7 +937,9 @@ namespace NetImage.ViewModels
                 : $"Moved '{filesToMove[0].Name}'";
         }
 
-        private async void ExecuteExtract(object? parameter)
+        private async void ExecuteExtract(object? parameter) => await ExecuteExtractAsync();
+
+        private async Task ExecuteExtractAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
@@ -912,15 +962,9 @@ namespace NetImage.ViewModels
             // If mixed selection or multiple folders, require folder destination
             if (hasFolders && hasFiles || (hasFolders && itemsToExtract.Count > 1))
             {
-                var folderDialog = new OpenFolderDialog
-                {
-                    Title = "Select Destination Folder"
-                };
-
-                if (folderDialog.ShowDialog() != true)
+                var destPath = PromptForFolder("Select Destination Folder");
+                if (string.IsNullOrEmpty(destPath))
                     return;
-
-                var destPath = folderDialog.FolderName;
 
                 try
                 {
@@ -963,12 +1007,8 @@ namespace NetImage.ViewModels
             else if (hasFolders)
             {
                 // Only folders selected
-                var folderDialog = new OpenFolderDialog
-                {
-                    Title = "Select Destination Folder"
-                };
-
-                if (folderDialog.ShowDialog() != true)
+                var targetFolder = PromptForFolder("Select Destination Folder");
+                if (string.IsNullOrEmpty(targetFolder))
                     return;
 
                 try
@@ -978,22 +1018,22 @@ namespace NetImage.ViewModels
                         if (item.IsFolder)
                         {
                             var destPath = isSingleItem && string.IsNullOrEmpty(item.Path)
-                                ? folderDialog.FolderName
-                                : DiskImageWorker.ResolveSafeDestinationPath(folderDialog.FolderName, item.Name);
+                                ? targetFolder
+                                : DiskImageWorker.ResolveSafeDestinationPath(targetFolder, item.Name);
 
                             if (destPath == null)
                                 continue;
 
                             await RunBusyOperationAsync(
                                 "Extracting folder...",
-                                () => worker.ExtractFolderAsync(item.Path, folderDialog.FolderName, destPath, CreateProgressReporter("Extracting folder...")),
+                                () => worker.ExtractFolderAsync(item.Path, targetFolder, destPath, CreateProgressReporter("Extracting folder...")),
                                 progressText: item.Name);
                         }
                     }
 
                     StatusText = itemsToExtract.Count > 1
-                        ? $"Extracted {itemsToExtract.Count} folders to '{folderDialog.FolderName}'"
-                        : $"Extracted folder '{itemsToExtract[0].Name}' to '{folderDialog.FolderName}'";
+                        ? $"Extracted {itemsToExtract.Count} folders to '{targetFolder}'"
+                        : $"Extracted folder '{itemsToExtract[0].Name}' to '{targetFolder}'";
                 }
                 catch (Exception ex)
                 {
@@ -1005,15 +1045,11 @@ namespace NetImage.ViewModels
                 // Only files selected
                 if (isSingleItem)
                 {
-                    // Single file: use SaveFileDialog for explicit path
-                    var saveFileDialog = new SaveFileDialog
-                    {
-                        Title = "Extract File",
-                        FileName = itemsToExtract[0].Name,
-                        Filter = "All Files|*.*"
-                    };
+                    // Single file: ask the view for an explicit destination path
+                    var args = new SaveFileRequestEventArgs("Extract File", "All Files|*.*", itemsToExtract[0].Name);
+                    SaveFileRequested?.Invoke(this, args);
 
-                    if (saveFileDialog.ShowDialog() == true)
+                    if (args.Confirmed && !string.IsNullOrEmpty(args.FileName))
                     {
                         try
                         {
@@ -1028,10 +1064,10 @@ namespace NetImage.ViewModels
                                         throw new InvalidOperationException($"Could not extract '{item.Name}'. File not found or read error.");
                                     }
 
-                                    await Task.Run(() => System.IO.File.WriteAllBytes(saveFileDialog.FileName, content));
+                                    await Task.Run(() => System.IO.File.WriteAllBytes(args.FileName, content));
                                 },
                                 progressText: itemsToExtract[0].Name);
-                            StatusText = $"Extracted '{itemsToExtract[0].Name}' to '{saveFileDialog.FileName}'";
+                            StatusText = $"Extracted '{itemsToExtract[0].Name}' to '{args.FileName}'";
                         }
                         catch (Exception ex)
                         {
@@ -1042,15 +1078,9 @@ namespace NetImage.ViewModels
                 else
                 {
                     // Multiple files: require folder destination
-                    var folderDialog = new OpenFolderDialog
-                    {
-                        Title = "Select Destination Folder"
-                    };
-
-                    if (folderDialog.ShowDialog() != true)
+                    var destPath = PromptForFolder("Select Destination Folder");
+                    if (string.IsNullOrEmpty(destPath))
                         return;
-
-                    var destPath = folderDialog.FolderName;
 
                     try
                     {
@@ -1078,7 +1108,9 @@ namespace NetImage.ViewModels
             }
         }
 
-        private async void ExecuteFormat(object? parameter)
+        private async void ExecuteFormat(object? parameter) => await ExecuteFormatAsync();
+
+        private async Task ExecuteFormatAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
@@ -1109,7 +1141,9 @@ namespace NetImage.ViewModels
             }
         }
 
-        private async void ExecuteEdit(object? parameter)
+        private async void ExecuteEdit(object? parameter) => await ExecuteEditAsync();
+
+        private async Task ExecuteEditAsync()
         {
             if (_imageWorker == null || _selectedItem == null || IsBusy)
                 return;
@@ -1140,19 +1174,19 @@ namespace NetImage.ViewModels
                 return;
             }
 
-            // Open edit dialog
-            var dialog = new FileEditDialog();
-            dialog.Owner = System.Windows.Application.Current.MainWindow;
-            dialog.SetFileContent(item.Name, content, item.Size, item.Modified);
+            // Ask the view to show the text editor.
+            var request = new FileEditRequestEventArgs(item.Name, content, item.Size, item.Modified);
+            FileEditRequested?.Invoke(this, request);
 
-            if (dialog.ShowDialog() != true || dialog.EditedContent == null)
+            if (!request.Confirmed || request.EditedContent == null)
                 return;
 
+            var editedContent = request.EditedContent;
             try
             {
                 await RunBusyOperationAsync(
                     "Saving file changes...",
-                    () => Task.Run(() => worker.UpdateFile(item.Path, dialog.EditedContent)),
+                    () => Task.Run(() => worker.UpdateFile(item.Path, editedContent)),
                     progressText: item.Name);
                 BuildTreeView();
                 RefreshDiskSpaceText();
@@ -1204,59 +1238,49 @@ namespace NetImage.ViewModels
             }
         }
 
-        private async void ExecuteBootSector(object? parameter)
+        private async void ExecuteBootSector(object? parameter) => await ExecuteBootSectorAsync();
+
+        private async Task ExecuteBootSectorAsync()
         {
             if (_imageWorker == null || IsBusy)
                 return;
 
             var worker = _imageWorker;
 
-            // Get the boot sector from the image data
-            byte[] bootSector = await Task.Run(() =>
+            // Read only the 512-byte boot header through the worker; cloning the
+            // whole image just to extract 512 bytes is wasteful for large images.
+            byte[] bootSector;
+            try
             {
-                var imageData = worker.GetImageData();
-                if (imageData == null || imageData.Length < 512)
-                    throw new InvalidOperationException("Image is too small to contain a boot sector.");
-
-                // Check if this is a partitioned image (MBR)
-                long partitionStartSector = worker.GetPartitionStartSector();
-                long bootSectorOffset = partitionStartSector * 512;
-
-                if (bootSectorOffset + 512 > imageData.Length)
-                    throw new InvalidOperationException("Boot sector is out of bounds.");
-
-                var bs = new byte[512];
-                Array.Copy(imageData, (int)bootSectorOffset, bs, 0, 512);
-                return bs;
-            });
-
-            if (bootSector == null)
+                bootSector = await Task.Run(() => worker.GetBootSector());
+            }
+            catch (Exception ex)
             {
-                StatusText = "Could not read boot sector.";
+                StatusText = $"Could not read boot sector: {ex.Message}";
                 return;
             }
 
-            // Open boot sector editor dialog
-            var dialog = new BootSectorDialog();
-            dialog.Owner = System.Windows.Application.Current.MainWindow;
-            dialog.SetBootSector(bootSector);
+            // Ask the view to show the boot-sector editor.
+            var request = new BootSectorEditRequestEventArgs(bootSector);
+            BootSectorEditRequested?.Invoke(this, request);
 
-            if (dialog.ShowDialog() != true || dialog.EditedBootSector == null)
+            if (!request.Confirmed || request.EditedBootSector == null)
                 return;
 
+            var editedBootSector = request.EditedBootSector;
             // Save the edited boot sector back to the image
             try
             {
                 await RunBusyOperationAsync(
                     "Saving boot sector...",
                     () => Task.Run(() =>
-                    {
-                        long partitionStartSector = worker.GetPartitionStartSector();
-                        long bootSectorOffset = partitionStartSector * 512;
-                        worker.UpdateBootSector((int)bootSectorOffset, dialog.EditedBootSector);
-                    }),
+                        worker.UpdateBootSector(worker.GetBootSectorOffset(), editedBootSector)),
                     progressText: "Boot Sector");
 
+                // Boot-sector edits can change the volume label and FAT geometry,
+                // so rebuild the tree and disk-space information as well.
+                BuildTreeView();
+                RefreshDiskSpaceText();
                 HasUnsavedChanges = true;
                 StatusText = "Boot sector saved.";
             }
@@ -1271,10 +1295,7 @@ namespace NetImage.ViewModels
             if (_imageWorker == null || IsBusy)
                 return;
 
-            var dialog = new ImageMapDialog();
-            dialog.Owner = System.Windows.Application.Current.MainWindow;
-            dialog.LoadImage(_imageWorker);
-            dialog.ShowDialog();
+            ImageMapRequested?.Invoke(this, new ImageMapRequestEventArgs(_imageWorker));
         }
 
         private void ExecuteSize(object? parameter)
@@ -1297,67 +1318,57 @@ namespace NetImage.ViewModels
             FolderSizeRequested?.Invoke(this, new FolderSizeEventArgs(folderName, totalSize, fileCount, folderCount));
         }
 
-        private async void ExecuteSave(object? parameter)
-        {
-            if (_imageWorker == null || IsBusy)
-                return;
+        private async void ExecuteSave(object? parameter) => await SaveImageAsync();
 
-            var worker = _imageWorker;
-            try
-            {
-                await RunBusyOperationAsync(
-                    "Saving image...",
-                    () => Task.Run(async () => await worker.SaveAsync(worker.FilePath)),
-                    progressText: System.IO.Path.GetFileName(worker.FilePath));
-                HasUnsavedChanges = false;
-                StatusText = $"Saved: {worker.FilePath}";
-            }
-            catch (Exception ex)
-            {
-                SaveError?.Invoke(this, $"Could not save image:\n{ex.Message}");
-            }
-        }
+        /// <summary>
+        /// Saves the current image. Images without a path trigger the same Save As
+        /// prompt used before discarding, so "Save" never silently drops a new image.
+        /// Returns true when the image was saved and false on cancellation or error.
+        /// </summary>
+        public Task<bool> SaveImageAsync() => SaveCurrentImageBeforeDiscardingAsync();
 
         private void ExecutePartitions(object? parameter)
         {
             if (_imageWorker == null || _imageWorker.Partitions.Count == 0 || IsBusy)
                 return;
 
-            var dialog = new PartitionsDialog(_imageWorker.Partitions, _imageWorker.BytesPerSector);
-            dialog.ShowDialog();
+            PartitionsRequested?.Invoke(
+                this,
+                new PartitionsRequestEventArgs(_imageWorker.Partitions, _imageWorker.BytesPerSector));
         }
 
-        private async void ExecuteSaveAs(object? parameter)
+        private async void ExecuteSaveAs(object? parameter) => await ExecuteSaveAsAsync();
+
+        private async Task ExecuteSaveAsAsync()
         {
-            if (_imageWorker == null || IsBusy)
+            if (_imageWorker == null || IsBusy || _isSaveInProgress || _isCloseInProgress)
                 return;
 
-            var worker = _imageWorker;
-            var saveFileDialog = new SaveFileDialog
+            _isSaveInProgress = true;
+            try
             {
-                Title = "Save Disk Image As",
-                Filter = "Disk Image Files|*.ima;*.img|All Files|*.*",
-                FileName = string.IsNullOrEmpty(worker.FilePath) ? "newdisk.img" : System.IO.Path.GetFileName(worker.FilePath)
-            };
+                var worker = _imageWorker;
+                var fileName = string.IsNullOrEmpty(worker.FilePath) ? "newdisk.img" : System.IO.Path.GetFileName(worker.FilePath);
+                var targetPath = PromptForSaveFile("Save Disk Image As", fileName);
+                if (string.IsNullOrEmpty(targetPath))
+                    return;
 
-            if (saveFileDialog.ShowDialog() == true)
+                await RunBusyOperationAsync(
+                    "Saving image...",
+                    () => Task.Run(() => worker.SaveAsync(targetPath)),
+                    progressText: System.IO.Path.GetFileName(targetPath));
+                worker.FilePath = targetPath;
+                HasUnsavedChanges = false;
+                UpdateCommandStates();
+                StatusText = $"Saved as: {targetPath}";
+            }
+            catch (Exception ex)
             {
-                try
-                {
-                    await RunBusyOperationAsync(
-                        "Saving image...",
-                        () => Task.Run(async () => await worker.SaveAsync(saveFileDialog.FileName)),
-                        progressText: System.IO.Path.GetFileName(saveFileDialog.FileName));
-                    worker.FilePath = saveFileDialog.FileName;
-                    _canSaveCurrentImage = true;
-                    HasUnsavedChanges = false;
-                    UpdateCommandStates();
-                    StatusText = $"Saved as: {saveFileDialog.FileName}";
-                }
-                catch (Exception ex)
-                {
-                    SaveError?.Invoke(this, $"Could not save image:\n{ex.Message}");
-                }
+                SaveError?.Invoke(this, $"Could not save image:\n{ex.Message}");
+            }
+            finally
+            {
+                _isSaveInProgress = false;
             }
         }
 
@@ -1369,18 +1380,19 @@ namespace NetImage.ViewModels
         /// </summary>
         private async Task<bool> SaveCurrentImageBeforeDiscardingAsync()
         {
-            if (_imageWorker == null)
+            if (_imageWorker == null || _isSaveInProgress || IsBusy)
                 return false;
 
-            var worker = _imageWorker;
-
+            _isSaveInProgress = true;
             try
             {
+                var worker = _imageWorker;
+
                 if (!string.IsNullOrEmpty(worker.FilePath))
                 {
                     await RunBusyOperationAsync(
                         "Saving image...",
-                        () => Task.Run(async () => await worker.SaveAsync(worker.FilePath)),
+                        () => Task.Run(() => worker.SaveAsync(worker.FilePath)),
                         progressText: System.IO.Path.GetFileName(worker.FilePath));
                     HasUnsavedChanges = false;
                     StatusText = $"Saved: {worker.FilePath}";
@@ -1393,11 +1405,10 @@ namespace NetImage.ViewModels
 
                 await RunBusyOperationAsync(
                     "Saving image...",
-                    () => Task.Run(async () => await worker.SaveAsync(targetPath)),
+                    () => Task.Run(() => worker.SaveAsync(targetPath)),
                     progressText: System.IO.Path.GetFileName(targetPath));
 
                 worker.FilePath = targetPath;
-                _canSaveCurrentImage = true;
                 HasUnsavedChanges = false;
                 UpdateCommandStates();
                 StatusText = $"Saved as: {targetPath}";
@@ -1407,6 +1418,10 @@ namespace NetImage.ViewModels
             {
                 SaveError?.Invoke(this, $"Could not save image:\n{ex.Message}");
                 return false;
+            }
+            finally
+            {
+                _isSaveInProgress = false;
             }
         }
 
@@ -1526,7 +1541,7 @@ namespace NetImage.ViewModels
             PartitionsCommand.Enabled = hasLoadedImage && _imageWorker!.Partitions.Count > 0 && !IsBusy;
             ImageMapCommand.Enabled = hasLoadedImage && !IsBusy;
             SizeCommand.Enabled = hasLoadedImage && hasTreeSelection && !IsBusy;
-            SaveCommand.Enabled = hasLoadedImage && _canSaveCurrentImage && !IsBusy;
+            SaveCommand.Enabled = hasLoadedImage && !IsBusy;
             SaveAsCommand.Enabled = hasLoadedImage && !IsBusy;
         }
 

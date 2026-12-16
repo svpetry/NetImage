@@ -243,6 +243,288 @@ namespace NetImage.Tests.ViewModels
             }
         }
 
+        [Test]
+        public async Task SaveImageAsync_WithNewImage_UsesSaveAsDialog()
+        {
+            var tempDir = CreateTempDir();
+            try
+            {
+                var targetPath = Path.Combine(tempDir, "saved.img");
+                var worker = CreateWorkerWithNestedFolder();
+                var viewModel = CreateViewModel(worker);
+                SetHasUnsavedChanges(viewModel, true);
+                var prompted = false;
+
+                viewModel.SaveFileRequested += (_, e) =>
+                {
+                    prompted = true;
+                    e.Confirmed = true;
+                    e.FileName = targetPath;
+                };
+
+                var saved = await viewModel.SaveImageAsync();
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(prompted, Is.True);
+                    Assert.That(saved, Is.True);
+                    Assert.That(File.Exists(targetPath), Is.True);
+                    Assert.That(worker.FilePath, Is.EqualTo(targetPath));
+                    Assert.That(viewModel.HasUnsavedChanges, Is.False);
+                });
+            }
+            finally
+            {
+                DeleteTempDir(tempDir);
+            }
+        }
+
+        [Test]
+        public async Task SaveImageAsync_WithKnownPath_SavesInPlaceWithoutPrompt()
+        {
+            var tempDir = CreateTempDir();
+            try
+            {
+                var imagePath = Path.Combine(tempDir, "existing.img");
+                var worker = CreateWorkerWithNestedFolder();
+                await worker.SaveAsync(imagePath);
+                worker.FilePath = imagePath;
+                worker.AddFile("NEW.TXT", Encoding.ASCII.GetBytes("new"));
+
+                var viewModel = CreateViewModel(worker);
+                SetHasUnsavedChanges(viewModel, true);
+                var prompted = false;
+                viewModel.SaveFileRequested += (_, _) => prompted = true;
+
+                var saved = await viewModel.SaveImageAsync();
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(prompted, Is.False);
+                    Assert.That(saved, Is.True);
+                    Assert.That(viewModel.HasUnsavedChanges, Is.False);
+                });
+
+                var reopened = new DiskImageWorker(imagePath);
+                await reopened.OpenAsync();
+                Assert.That(reopened.FilesAndFolders.Select(e => e.Path), Does.Contain("NEW.TXT"));
+            }
+            finally
+            {
+                DeleteTempDir(tempDir);
+            }
+        }
+
+        [Test]
+        public async Task CloseImageAsync_WhenCancelled_ReturnsFalseAndKeepsImage()
+        {
+            var worker = CreateWorkerWithNestedFolder();
+            var viewModel = CreateViewModel(worker);
+            SetHasUnsavedChanges(viewModel, true);
+            viewModel.CloseImageRequested += (_, e) => e.AllowClose = false;
+
+            var closed = await viewModel.CloseImageAsync();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(closed, Is.False);
+                Assert.That(GetImageWorker(viewModel), Is.SameAs(worker));
+                Assert.That(viewModel.HasUnsavedChanges, Is.True);
+            });
+        }
+
+        [Test]
+        public async Task CloseImageAsync_WhenSaveAccepted_SavesNewImageThenClearsState()
+        {
+            var tempDir = CreateTempDir();
+            try
+            {
+                var targetPath = Path.Combine(tempDir, "closed.img");
+                var worker = CreateWorkerWithNestedFolder();
+                var viewModel = CreateViewModel(worker);
+                SetHasUnsavedChanges(viewModel, true);
+                viewModel.CloseImageRequested += (_, e) =>
+                {
+                    e.AllowClose = true;
+                    e.SaveChanges = true;
+                };
+                viewModel.SaveFileRequested += (_, e) =>
+                {
+                    e.Confirmed = true;
+                    e.FileName = targetPath;
+                };
+
+                var closed = await viewModel.CloseImageAsync();
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(closed, Is.True);
+                    Assert.That(File.Exists(targetPath), Is.True);
+                    Assert.That(GetImageWorker(viewModel), Is.Null);
+                    Assert.That(viewModel.HasUnsavedChanges, Is.False);
+                    Assert.That(viewModel.TreeItems, Is.Empty);
+                });
+            }
+            finally
+            {
+                DeleteTempDir(tempDir);
+            }
+        }
+
+        [Test]
+        public async Task OpenImageFileAsync_OnSuccess_ResetsDirtyStateAndProgress()
+        {
+            var tempDir = CreateTempDir();
+            try
+            {
+                var imagePath = Path.Combine(tempDir, "source.img");
+                var sourceWorker = CreateWorkerWithNestedFolder();
+                await sourceWorker.SaveAsync(imagePath);
+
+                var viewModel = CreateViewModel(CreateWorkerWithNestedFolder());
+                SetHasUnsavedChanges(viewModel, true);
+                viewModel.SelectedItems.Add(new TreeItem("DOCS", "DOCS"));
+                InvokeBuildTreeView(viewModel);
+
+                await viewModel.OpenImageFileAsync(imagePath);
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(viewModel.HasUnsavedChanges, Is.False);
+                    Assert.That(viewModel.HasImageError, Is.False);
+                    Assert.That(viewModel.ImageErrorMessage, Is.Empty);
+                    Assert.That(viewModel.IsProgressVisible, Is.False);
+                    Assert.That(viewModel.SelectedItems, Is.Empty);
+                    Assert.That(viewModel.StatusText, Does.StartWith("Opened:"));
+                });
+            }
+            finally
+            {
+                DeleteTempDir(tempDir);
+            }
+        }
+
+        [Test]
+        public async Task ExecuteNewAsync_WhenDialogConfirmed_CreatesCleanImage()
+        {
+            var viewModel = new MainViewModel();
+            NewImageRequestEventArgs? captured = null;
+            viewModel.NewImageRequested += (_, e) =>
+            {
+                captured = e;
+                e.Confirmed = true;
+                e.SelectedSize = 1_474_560;
+            };
+
+            await InvokePrivateTaskAsync(viewModel, "ExecuteNewAsync");
+
+            var worker = GetImageWorker(viewModel);
+            Assert.Multiple(() =>
+            {
+                Assert.That(captured, Is.Not.Null);
+                Assert.That(worker, Is.Not.Null);
+                Assert.That(worker!.IsLoaded, Is.True);
+                Assert.That(viewModel.HasUnsavedChanges, Is.False);
+                Assert.That(viewModel.StatusText, Does.Contain("New"));
+            });
+        }
+
+        [Test]
+        public async Task ExecuteOpenAsync_RequestsFilePathFromView()
+        {
+            var viewModel = new MainViewModel();
+            OpenFileRequestEventArgs? captured = null;
+            viewModel.OpenFileRequested += (_, e) => captured = e;
+
+            await InvokePrivateTaskAsync(viewModel, "ExecuteOpenAsync");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(captured, Is.Not.Null);
+                Assert.That(captured!.Title, Does.Contain("Open"));
+                Assert.That(captured.Filter, Does.Contain("*.ima"));
+            });
+        }
+
+        [Test]
+        public async Task ExecuteDeleteAsync_DeletesEverySelectedItem()
+        {
+            var worker = CreateWorkerWithNestedFolder();
+            worker.AddFile("A.TXT", Encoding.ASCII.GetBytes("a"));
+            worker.AddFile("B.TXT", Encoding.ASCII.GetBytes("b"));
+            var viewModel = CreateViewModel(worker);
+            viewModel.SelectedItems.Add(new TreeItem("A.TXT", "A.TXT", 1));
+            viewModel.SelectedItems.Add(new TreeItem("B.TXT", "B.TXT", 1));
+            string? error = null;
+            viewModel.DeleteError += (_, message) => error = message;
+
+            await InvokePrivateTaskAsync(viewModel, "ExecuteDeleteAsync");
+
+            var paths = worker.FilesAndFolders.Select(entry => entry.Path).ToList();
+            Assert.Multiple(() =>
+            {
+                Assert.That(error, Is.Null);
+                Assert.That(paths, Does.Not.Contain("A.TXT"));
+                Assert.That(paths, Does.Not.Contain("B.TXT"));
+                Assert.That(paths, Does.Contain("DOCS\\TEXT\\FILE.TXT"));
+                Assert.That(viewModel.HasUnsavedChanges, Is.True);
+            });
+        }
+
+        [Test]
+        public async Task MoveItemsAsync_MovesEveryFileToTargetDirectory()
+        {
+            var worker = CreateWorkerWithNestedFolder();
+            worker.AddFile("A.TXT", Encoding.ASCII.GetBytes("a"));
+            worker.AddFile("B.TXT", Encoding.ASCII.GetBytes("b"));
+            var viewModel = CreateViewModel(worker);
+            string? error = null;
+            viewModel.MoveError += (_, message) => error = message;
+            var items = new[]
+            {
+                new TreeItem("A.TXT", "A.TXT", 1),
+                new TreeItem("B.TXT", "B.TXT", 1)
+            };
+
+            await viewModel.MoveItemsAsync(items, "DOCS");
+
+            var paths = worker.FilesAndFolders.Select(entry => entry.Path).ToList();
+            Assert.Multiple(() =>
+            {
+                Assert.That(error, Is.Null);
+                Assert.That(paths, Does.Not.Contain("A.TXT"));
+                Assert.That(paths, Does.Not.Contain("B.TXT"));
+                Assert.That(paths, Does.Contain("DOCS\\A.TXT"));
+                Assert.That(paths, Does.Contain("DOCS\\B.TXT"));
+                Assert.That(viewModel.HasUnsavedChanges, Is.True);
+            });
+        }
+
+        [Test]
+        public async Task ExecuteBootSectorAsync_AfterEdit_RefreshesTreeView()
+        {
+            var worker = CreateWorkerWithNestedFolder();
+            var viewModel = CreateViewModel(worker);
+            InvokeBuildTreeView(viewModel);
+            var treeBuilds = 0;
+            viewModel.TreeViewBuilt += (_, _) => treeBuilds++;
+
+            viewModel.BootSectorEditRequested += (_, e) =>
+            {
+                e.Confirmed = true;
+                e.EditedBootSector = (byte[])e.BootSector.Clone();
+            };
+
+            await InvokePrivateTaskAsync(viewModel, "ExecuteBootSectorAsync");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(viewModel.HasUnsavedChanges, Is.True);
+                Assert.That(viewModel.StatusText, Is.EqualTo("Boot sector saved."));
+                Assert.That(treeBuilds, Is.EqualTo(1), "The tree must be rebuilt after a boot-sector edit.");
+            });
+        }
+
         private static MainViewModel CreateViewModel(DiskImageWorker worker)
         {
             var viewModel = new MainViewModel();
@@ -267,6 +549,14 @@ namespace NetImage.Tests.ViewModels
             var buildTreeViewMethod = typeof(MainViewModel).GetMethod("BuildTreeView", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.That(buildTreeViewMethod, Is.Not.Null);
             buildTreeViewMethod!.Invoke(viewModel, null);
+        }
+
+        private static async Task InvokePrivateTaskAsync(MainViewModel viewModel, string methodName)
+        {
+            var method = typeof(MainViewModel).GetMethod(methodName, BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.That(method, Is.Not.Null);
+            var task = (Task)method!.Invoke(viewModel, null)!;
+            await task;
         }
 
         private static TreeItem? FindTreeItem(IEnumerable<TreeItem> items, string path)
